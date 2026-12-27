@@ -1,8 +1,8 @@
 namespace tidy
 
-/// Shows which worktrees, branches and containers are in use. Changes nothing unless you
-/// tick items on the screen, review the commands and press y.
+/// Removes nothing unless you tick items on the screen, review the commands and confirm.
 @derive(cli.Command)
+@cli.Command(name: "tidy", about: "Shows where disk space went and which development leftovers are safe to delete")
 struct Args {
     @cli.Command(help: "Print everything as JSON, for agents and scripts")
     json: bool,
