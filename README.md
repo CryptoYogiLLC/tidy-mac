@@ -1,10 +1,26 @@
 # tidy
 
-A Mac tool that shows where your disk went, and which leftovers from development work are safe to
-delete. Written in [Blood](https://github.com/anomalyco/blood).
+[![check](https://github.com/CryptoYogiLLC/tidy-mac/actions/workflows/check.yml/badge.svg)](https://github.com/CryptoYogiLLC/tidy-mac/actions/workflows/check.yml)
 
-It was built for a Mac where several coding agents work at once and leave worktrees, clones, scratch
-folders and containers behind.
+**See where your Mac's disk went, and safely clear what development work leaves behind.**
+
+![tidy scans a folder, ticks five merged worktrees, shows the commands and moves them to the Trash](docs/images/demo.gif)
+
+*The real app, on a made-up home folder. The pointer was added afterwards.*
+
+Coding agents leave worktrees, clones, scratch folders and containers everywhere. tidy finds them,
+says which are safe to remove and why, and removes nothing until you confirm.
+
+1. **Scan** any folder or the whole disk: what is big, what is new, what looks left over.
+2. **Read the verdict** on each item: **safe**, **check** or **keep**, with the reason beside it.
+3. **Tick, review, confirm.** You see the exact commands first. Folders go to the Trash.
+
+tidy is written in [Blood](https://github.com/anomalyco/blood), a new programming language. I built it
+with a coding agent over a Christmas weekend, and wrote up
+**[what that was like and what went wrong](docs/building-with-blood.md)**.
+
+[Install](#install) · [Use it](#use-it) · [What it will and will not delete](#what-it-will-and-will-not-delete) ·
+[Privacy](#privacy-and-untrusted-repositories) · [Limits](#limits)
 
 ## What it shows
 
@@ -17,26 +33,72 @@ folders and containers behind.
 - **Caches and disks:** package caches, virtual disks, and space Docker could release.
 - **Search notes:** notes and memories kept by Claude Code, Codex, Serena and Obsidian.
 
+| Leftovers from a scan | The review before anything is removed |
+| --- | --- |
+| ![A list of leftovers, each marked safe or check with a reason](docs/images/leftovers.png) | ![Five items with the exact command for each, and Cancel and Clean up buttons](docs/images/review.png) |
+
 It opens as a terminal screen or a Mac window, and scans only when asked. It can also copy a brief
 that asks a coding agent to review leftovers before you delete them.
 
 ## Install
 
-You need a Mac with Apple Silicon, macOS 15 or later, the Xcode Command Line Tools and
-[Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25).
+You need a Mac with Apple Silicon and macOS 15 or later. There is no ready-made download yet, so you
+build it yourself.
+
+**1. Get Apple's command line tools**, if you do not have them:
 
 ```sh
-git clone https://github.com/CryptoYogiLLC/tidy-mac.git && cd tidy-mac
+xcode-select --install
+```
+
+**2. Get Blood 0.0.25**, the version tidy is built with. This checks the download, then unpacks it into
+`~/blood-0.0.25`:
+
+```sh
+cd ~
+curl -fLO https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-macos-arm64.tar.gz
+echo "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566  blood-0.0.25-macos-arm64.tar.gz" | shasum -a 256 -c - &&
+  mkdir -p blood-0.0.25 && tar -xzf blood-0.0.25-macos-arm64.tar.gz -C blood-0.0.25
+export PATH="$HOME/blood-0.0.25:$PATH"
+```
+
+**3. Build tidy:**
+
+```sh
+git clone https://github.com/CryptoYogiLLC/tidy-mac.git
+cd tidy-mac
 blood pkg fetch   # downloads the libraries pinned in package.lock
 sh make-app.sh    # builds ./tidy and Tidy.app
-./tidy            # terminal screen
-open Tidy.app     # window
 ```
+
+**4. Open it:**
+
+```sh
+open Tidy.app     # the window
+./tidy            # or the terminal screen
+```
+
+You can drag `Tidy.app` into Applications. To remove tidy, delete the `tidy-mac` and `blood-0.0.25`
+folders, the app, and the files listed under [Privacy](#privacy-and-untrusted-repositories).
 
 macOS already has an unrelated `/usr/bin/tidy`, so use the full path or rename the program when you
 put it on your `PATH`.
 
-## Without a screen
+## Use it
+
+Start with **Find space to free** on the Home page, or open **Folder sizes** and pick where to scan.
+Click a row to see why it got its verdict. **Tick all safe** selects only the safe ones, and **Review
+and clean up** shows the commands before anything happens. If you are unsure about an item, **Copy
+brief** gives a coding agent what it needs to check it for you.
+
+The terminal screen does the same with the keyboard or mouse:
+
+![The terminal screen listing worktrees with safe, check and keep verdicts](docs/images/terminal.png)
+
+tidy looks for your repositories in `~/Projects`, `~/Developer`, `~/Code` and similar folders. If yours
+are elsewhere, start it with `./tidy --root DIR`, or `./tidy --window --root DIR` for the window.
+
+### Without a screen
 
 ```sh
 ./tidy --scan ~            # sizes, recent growth and leftovers in one folder
@@ -46,8 +108,6 @@ put it on your `PATH`.
 ./tidy --brief             # a review request to paste into a coding agent
 ./tidy --json              # everything, for scripts
 ```
-
-`--root DIR` says where your repositories are.
 
 ## What it will and will not delete
 
