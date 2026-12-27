@@ -484,6 +484,7 @@ pub fn Screen.update(mut s: Screen, move msg: Msg) -> tui.Action {
             s.map.containers = containers
             s.map.processes_known = known
             s.map.problems.append_move(move problems)
+            link(mut s.map)
         },
         .Total { page, count } => s.progress[page_index(page)].total = count,
         .Tree { tree } => { s.map.worktrees.push(tree); s.progress[page_index(.Worktrees)].seen += 1 },
@@ -501,6 +502,8 @@ pub fn Screen.update(mut s: Screen, move msg: Msg) -> tui.Action {
         .Hits { serial, found } => if serial == s.serial { s.found = .Some(found); s.progress[page_index(.Search)].state = .Done },
         .Finished { page } => {
             s.progress[page_index(page)].state = .Done
+            // The dashboard counts these too, whichever page is open.
+            if page is .Worktrees { link(mut s.map) }
             if page is .Worktrees && s.surveying { s.surveying = false; s.measure() }
         },
         .SizesDone => s.measuring.state = .Done,

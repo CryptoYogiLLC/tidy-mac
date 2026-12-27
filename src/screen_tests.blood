@@ -96,6 +96,20 @@ test "sizes are measured only after the list is complete" {
     assert app.contains("2.0 GB")
 }
 
+test "finding space from Home counts what is safe without opening the list" {
+    let s = blank()
+    let _ = s.update(Msg.Survey)
+    let _ = s.update(Msg.Live { processes: [], containers: [], known: true, problems: [] })
+    let _ = s.update(Msg.Tree { tree: old() })
+    let _ = s.update(Msg.Finished { page: .Worktrees })
+    let _ = s.update(Msg.Size { path: "/h/old", usage: .Some(Usage { own: 5000 }) })
+    assert s.page is .Home && status(s, .Worktrees, 0) == "1 safe, 0 to check"
+    assert recoverable(s) == 5000
+    // Something starts in it.
+    let _ = s.update(Msg.Live { processes: [proc("/h/old")], containers: [], known: true, problems: [] })
+    assert recoverable(s) == 0
+}
+
 test "every page survives a tiny window" {
     let pages: Vec<u32> = ['1', '2', '3', '4', '5', '6']
     for c in pages {
