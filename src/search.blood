@@ -1,0 +1,77 @@
+/// Finds notes by words. The files are read fresh each time, so results are never out of date.
+namespace tidy
+
+/// Notes imported from Apple Notes are often personal, so they are left out.
+pub const PRIVATE_FOLDERS: [str; 1] = ["Apple Notes"]
+
+/// A place notes live. `label` tells the reader where a result came from.
+pub struct Source { pub label: str, pub dir: str }
+
+pub struct Hit { pub source: str, pub path: str, pub title: str, pub excerpt: str, pub score: u64 }
+
+/// The words to look for, in lower case.
+pub fn words_of(query: str) -> Vec<str> {
+    [w.clone() for w in std.text.split_whitespace(std.text.lower(query))]
+}
+
+/// Scores one note, or nothing unless every word appears. A word in the title counts most.
+pub fn match_note(source: str, path: str, text: str, words: Vec<str>) -> Option<Hit> {
+    if words.len() == 0 { return .None }
+    let title = base_name(path)
+    let low_title = std.text.lower(title)
+    let low = std.text.lower(text)
+    let score: u64 = 0
+    for w in words {
+        let seen = std.text.count(low, w)
+        let titled = low_title.contains(w)
+        if seen == 0 && !titled { return .None }
+        score += std.num.min(seen, 10) + if titled { 20 } else { 0 }
+    }
+    let best = ""
+    let most: u64 = 0
+    for line in text.lines() {
+        let l = std.text.lower(line)
+        let n: u64 = 0
+        for w in words { if l.contains(w) { n += 1 } }
+        if n > most { most = n; best = line.trim().clone() }
+    }
+    .Some(Hit { source: source.clone(), path: path.clone(), title, excerpt: ui.tokens.fit(best, 400, .Right), score })
+}
+
+/// Agent memories first and Obsidian last, because the vault holds older copies of them.
+priv fn sources(home: str, root: str) -> Vec<Source> needs { Probe } {
+    let out: Vec<Source> = []
+    let claude = std.path.join(home, ".claude/projects")
+    for p in Probe.folders(claude) { out.push(Source { label: "Claude", dir: std.path.join(claude, std.path.join(p, "memory")) }) }
+    out.push(Source { label: "Codex", dir: std.path.join(home, ".codex/memories") })
+    for r in Probe.folders(root) {
+        let dir = std.path.join(root, r)
+        // A linked worktree has a `.git` file; its memories repeat the main folder's.
+        if Probe.exists(std.path.join(dir, ".git/HEAD")) { out.push(Source { label: "Serena", dir: std.path.join(dir, ".serena/memories") }) }
+    }
+    out.push(Source { label: "Obsidian", dir: std.path.join(home, "Library/Mobile Documents/iCloud~md~obsidian/Documents") })
+    out
+}
+
+pub struct Found { pub hits: Vec<Hit>, pub searched: u64 }
+
+pub fn search(home: str, root: str, query: str) -> Found needs { Probe, std.tasks.Tasks } {
+    let words = words_of(query)
+    let skip: Vec<str> = [".obsidian", ".trash", ".git", "node_modules"]
+    for p in PRIVATE_FOLDERS { skip.push(p.clone()) }
+    let files: Vec<(str, str)> = []
+    for s in sources(home, root) { for f in Probe.notes(s.dir, skip) { files.push((s.label.clone(), f.clone())) } }
+    let tried = std.tasks.par_map_dynamic(files, 16) { f =>
+        match Probe.text(f.1) {
+            .Some(text) => match_note(f.0, f.1, text, words),
+            .None => Option<Hit>.None,
+        }
+    }
+    let seen: Set<str> = Set.new()
+    let hits: Vec<Hit> = []
+    for t in move tried {
+        if t is .Some(h) { if seen.insert("${h.title}\n${h.excerpt}\n${h.score}") { hits.push(h.clone()) } }
+    }
+    hits.sort_by { a, b => b.score.cmp(a.score) }
+    Found { hits, searched: files.len() }
+}

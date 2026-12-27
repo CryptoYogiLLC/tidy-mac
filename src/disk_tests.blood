@@ -1,0 +1,21 @@
+namespace tidy
+
+@target(os: "macos")
+test "counts space on disk, not file length, and skips nested worktrees" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys } {
+        let t = std.r#test.TempDir.with_prefix("tidy-disk")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(t.join("a/b")?)?
+        std.sys.Fs.make_dir_all(t.join("nested")?)?
+        std.sys.write_text(t.join("a/b/one")?, "x")?
+        std.sys.write_text(t.join("two")?, "y")?
+        std.sys.write_text(t.join("nested/three")?, "z")?
+        let .Some(u) = measure_tree(t.path(), [t.join("nested")?]) else { fail std.NotFound {} }
+        assert u.files == 2 && u.own >= 1024 && u.own % 512 == 0 && u.linked == 0 && u.unreadable == 0
+    }
+}
+
+@target(os: "macos")
+test "a folder that cannot be opened has no size, rather than zero" {
+    provide { std.os.Libc, walk.DarwinBulkSys } { assert measure_tree("/no/such/folder", []) is .None }
+}

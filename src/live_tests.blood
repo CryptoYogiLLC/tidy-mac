@@ -1,0 +1,122 @@
+/// Runs the real checks against real repositories in a temporary folder.
+namespace tidy
+
+const SETUP: str = "
+set -e
+cd \"$1\"
+export GIT_CONFIG_GLOBAL=/dev/null GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
+export GIT_AUTHOR_DATE='2020-01-01T00:00:00Z' GIT_COMMITTER_DATE='2020-01-01T00:00:00Z'
+git init -q -b main server && (cd server && echo a > a && git add a && git commit -qm one)
+for name in spare twin tagged hostile filtered hidden undone; do git clone -q server $$name; done
+(cd tagged && git checkout -q --detach && echo b > b && git add b && git commit -qm two && git tag only && git checkout -q main)
+printf '#!/bin/sh\\ntouch \"%s/ran\"\\ncat\\n' \"$1\" > evil.sh && chmod +x evil.sh
+(cd hostile && git config core.fsmonitor \"$1/evil.sh\")
+(cd filtered && git config filter.x.clean \"$1/evil.sh\" && echo '* filter=x' > .gitattributes && echo c > a)
+(cd hidden && git update-index --skip-worktree a && echo edited > a)
+(cd undone && git checkout -q -b work && echo z > z && git add z && git commit -qm add && git rm -q z && git commit -qm undo)
+(cd undone && git checkout -q -b squashed main && echo s > s && git add s && git commit -qm s)
+(cd server && echo s > s && git add s && git commit -qm merged) && git -C undone fetch -q
+(cd undone && git checkout -q -b mixed squashed && echo e > e && git add e && git commit -qm try && git rm -q e && git commit -qm untry)
+git clone -q server host && (cd host && git config extensions.worktreeConfig true && git worktree add -q ../linked -b linked 2>/dev/null && git config --worktree merge.x.driver \"$1/evil.sh\" && echo '* merge=x' > .git/info/attributes)
+(cd linked && echo l > a && git commit -qam l) && (cd server && echo m > a && git commit -qam m) && git -C host fetch -q
+for name in holds plain; do (cd spare && git worktree add -q ../$$name -b $$name && echo node_modules/ > ../$$name/.gitignore && cd ../$$name && git add . && git commit -qm i && git push -q origin $$name); done
+mkdir -p holds/node_modules && git init -q holds/node_modules/dep
+git clone -q server exsub && mkdir -p exsub/.git/modules/old
+mkdir -p outer/deep && cp -R tagged outer/deep/small
+mkdir -p scratch shut/inside && ln -s spare link
+"
+
+priv fn shell(script: str, dir: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = std.sys.Process.run(std.sys.Command { args: ["-c", script.clone(), "sh", dir.clone()], ..std.sys.command("/bin/sh") })?
+}
+
+/// Plans the removal of `path` from a fresh look at the disk.
+priv fn plan_now(path: str, others: Vec<str>, home: str) -> Plan needs { Probe, std.tasks.Tasks } {
+    let now = Probe.now()
+    let s = Scan { root: home.clone(), at: now }
+    let paths: Vec<str> = [path.clone()]
+    paths.append_cloned(others)
+    for p in paths { if Probe.dig(p, [], now) is .Some(d) { for x in d.items { s.items.push(x.clone()) } } }
+    if !([x.path.clone() for x in s.items]).contains(path) { s.items.push(Item { path: path.clone(), dir: home.clone() }) }
+    attach(mut s, look_at_checkouts(checkouts(s)), home)
+    for x in s.items { if x.path == path { return plan_item(x, s, home) } }
+    Plan.Blocked { why: "not found" }
+}
+
+test "real repositories: nothing of theirs runs, and nothing unique is offered" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("tidy-live")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let search = "/usr/bin:/bin:/usr/sbin"
+        let env = safe_environment([("HOME", tmp.path().clone()), ("GIT_CONFIG_GLOBAL", "/dev/null")], search)
+        // `Probe.Live` finds no Docker in this search path, which counts as nothing running.
+        let raw = tmp.path().clone()
+        shell(SETUP, raw)?
+        let dir = std.sys.pal_watch_darwin_canonical(raw) ?? raw
+        provide { Probe.Live(env, search, dir.clone(), std.path.join(dir, "scratch")) } {
+            let now = Probe.now()
+            let at = std.path.join(dir, "spare")
+            let spare = inspect_checkout(at, now)
+            assert !spare.lonely && spare.tree.changed is .Some(0)
+
+            // A repository's own settings must not make Git run anything.
+            let _ = inspect_checkout(std.path.join(dir, "hostile"), now)
+            let filtered = inspect_checkout(std.path.join(dir, "filtered"), now)
+            assert Probe.gone(std.path.join(dir, "ran")) && filtered.lonely
+
+            assert inspect_checkout(std.path.join(dir, "tagged"), now).lonely
+            assert inspect_checkout(std.path.join(dir, "exsub"), now).lonely
+
+            // The main folder's settings count when it is reached through a linked worktree.
+            assert open_repo(std.path.join(dir, "linked")).problem != ""
+            let _ = inspect_checkout(std.path.join(dir, "linked"), now)
+            assert Probe.gone(std.path.join(dir, "ran"))
+
+            // A repository in an ignored folder is invisible to `git status`.
+            assert inspect_checkout(std.path.join(dir, "holds"), now).tree.nested == 1
+            assert inspect_checkout(std.path.join(dir, "plain"), now).tree.nested == 0
+            assert inspect_checkout(std.path.join(dir, "hidden"), now).tree.hidden == 1
+            assert plan_now(std.path.join(dir, "outer"), [], dir) is .Blocked { .. }
+            assert protected(Probe.real(std.path.join(dir, "link")) ?? "", dir) == ""
+            assert Probe.real(std.path.join(dir, "link")) == .Some(at.clone())
+
+            // Work that was undone again is not the same as work that was merged.
+            let undone = open_repo(std.path.join(dir, "undone"))
+            for b in list_branches(undone, now)? {
+                let judged = inspect_branch(undone, Branch { checked_out: false, ..b.clone() })
+                if b.name == "work" { assert judged.merged is .No }
+                if b.name == "mixed" { assert judged.merged is .No }
+                if b.name == "squashed" { assert judged.merged is .Content }
+            }
+
+            // A folder that cannot be looked at is not a missing one.
+            shell("chmod 000 \"$1/shut\"", dir)?
+            let unseen = Probe.gone(std.path.join(dir, "shut/inside"))
+            shell("chmod 700 \"$1/shut\"", dir)?
+            assert !unseen
+        }
+    }
+}
+
+test "a cleanup stops when the folder changed after the review" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("tidy-live")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let search = "/usr/bin:/bin:/usr/sbin"
+        let raw = tmp.path().clone()
+        let dir = std.sys.pal_watch_darwin_canonical(raw) ?? raw
+        shell("mkdir -p \"$1/junk/sub\" && echo a > \"$1/junk/a\" && echo b > \"$1/junk/sub/b\" && touch -t 202001010000 \"$1/junk/a\" \"$1/junk/sub/b\"", dir)?
+        provide { Probe.Live(safe_environment([("HOME", dir.clone())], search), search, dir.clone(), dir.clone()) } {
+            let path = std.path.join(dir, "junk")
+            let looked = Probe.dig(path, [], Probe.now())
+            assert looked is .Some(_)
+            let .Some(d) = looked else { return }
+            let t = Target.Folder { path, folder: true, safe: false, at: Probe.now(), files: d.sum.files, bytes: d.sum.bytes, checkouts: [], twins: [] }
+            assert (try recheck(t)) is .Ok(_)
+            shell("mkdir \"$1/junk/sub/r\" && git init -q \"$1/junk/sub/r\"", dir)?
+            assert (try recheck(t)) is .Err(_)
+            shell("mv \"$1/junk\" \"$1/moved\" && ln -s \"$1/moved\" \"$1/junk\"", dir)?
+            assert (try recheck(t)) is .Err(_)
+        }
+    }
+}

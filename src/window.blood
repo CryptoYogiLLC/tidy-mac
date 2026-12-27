@@ -1,0 +1,411 @@
+/// The Mac window. It shows the same `Screen` the terminal does, so the rules, the review step and
+/// the workers are shared; only the drawing differs.
+namespace tidy
+
+const THEME: ui.tokens.Theme = ui.tokens.Theme.Dark
+const ROW_H: f32 = 31.0
+const POLL_MS: i64 = 80
+/// About the inside width of a dashboard tile.
+const BAR_W: f32 = 185.0
+
+/// `pending` counts jobs handed over and not finished. The window looks for results while it is
+/// above zero, and does nothing at all when it is zero. `top` is how far the list is scrolled, in points.
+struct Win { s: Screen, query: str = "", place: str = "", pending: u64 = 0, polling: bool = false, top: f32 = 0.0 }
+
+priv fn ends_job(m: Msg) -> bool {
+    match m { .Finished { .. } | .SizesDone | .Hits { .. } | .Cleaned { .. } | .Copied { .. } | .Figures { .. } | .ScanDone | .StopSent | .Picked { .. } => true, _ => false }
+}
+
+/// Applies one message, hands new work over, and keeps polling while any is unfinished.
+pub fn Win.turn(mut w: Win, move msg: Msg, mut cmds: ui.Cmds<Msg>, inbox: std.sync.Channel<Msg>, jobs: std.sync.Channel<Job>, cleaning: std.sync.Channel<bool>) {
+    match move msg {
+        .Leave => cmds.quit(),
+        .Go { page } => match w.s.cleanup {
+            // The page behind a cleanup stays put until it ends.
+            .Working | .Stopping => w.s.hint = "Stop the clean up first, or let it finish",
+            .Off => { w.top = 0.0; let _ = w.s.update(Msg.Go { page }) },
+            _ => { w.top = 0.0; let _ = w.s.update(Msg.Cancel); let _ = w.s.update(Msg.Go { page }) },
+        },
+        .Review => { w.s.hint = ""; let _ = w.s.update(Msg.Review) },
+        .Tick => {
+            w.polling = false
+            loop {
+                let .Ok(m) = inbox.try_recv() else { break }
+                if ends_job(m) && w.pending > 0 { w.pending -= 1 }
+                if m is .Cleaned { .. } { let _ = cleaning.try_recv() }
+                let _ = w.s.update(move m)
+            }
+        },
+        .Typed { text } => if w.s.page is .Folders { w.place = text } else { w.query = text },
+        .Submit => if w.s.page is .Folders { w.top = 0.0; w.s.scan_at(w.place) } else if w.s.page is .Search { w.top = 0.0; w.s.query.set_text(w.query.clone()); w.s.submit() },
+        .Step { down, view } => {
+            let _ = w.s.table.move_by(if down { 1 } else { -1 }, w.s.lines.len(), w.s.rows)
+            w.s.hint = ""
+            // A focused row or box would otherwise keep its outline while the selection moves on.
+            cmds.focus(ui.Id.none())
+            let row = w.s.table.selected.to_f32() * ROW_H
+            if row < w.top { w.top = row } else if row + ROW_H > w.top + view { w.top = row + ROW_H - view }
+        },
+        .Wheel { dy, view } => w.top = clamp_top(w.top + dy, w.s.lines.len(), view),
+        .Look { lens } => { w.top = 0.0; let _ = w.s.update(Msg.Look { lens }) },
+        .Show { only } => { w.top = 0.0; let _ = w.s.update(Msg.Show { only }) },
+        other => {
+            let before = w.s.here.clone()
+            let _ = w.s.update(move other)
+            if w.s.here != before { w.top = 0.0 }
+        },
+    }
+    let ready = w.s.wanted
+    w.s.wanted = []
+    for j in move ready { 
+        w.pending += 1
+        if j is .Clean { .. } { let _ = cleaning.send(true) }
+        let _ = jobs.send(move j)
+    }
+    if w.s.stale { w.s.rebuild() }
+    if w.pending > 0 && !w.polling { w.polling = true; cmds.after(std.time.millis(POLL_MS), Msg.Tick) }
+}
+
+/// Keeps the list from scrolling past either end.
+pub fn clamp_top(top: f32, count: u64, view: f32) -> f32 {
+    let most = count.to_f32() * ROW_H - view
+    if top > most && most > 0.0 { most } else if top < 0.0 || most <= 0.0 { 0.0 } else { top }
+}
+
+/// The list's height, less a little: everything else on the page takes about this much.
+priv fn list_view(v: ui.View<Msg>) -> f32 { let h = v.vp().h - 345.0; if h < ROW_H { ROW_H } else { h } }
+
+struct Colors { bg: ui.Color, side: ui.Color, panel: ui.Color, line: ui.Color, text: ui.Color, muted: ui.Color, accent: ui.Color, good: ui.Color, warn: ui.Color, bad: ui.Color }
+
+priv fn look() -> Colors {
+    let t = ui.Theme.dark()
+    Colors {
+        bg: t.bg, side: t.surface, panel: t.surface, line: t.border, text: t.text, muted: t.muted, accent: ui.Color.from_rgb(0x7FB2FF, 1.0),
+        good: ui.Color.from_rgb(0x5BC98C, 1.0), warn: ui.Color.from_rgb(0xE5B454, 1.0), bad: ui.Color.from_rgb(0xEF7D7D, 1.0),
+    }
+}
+
+/// One line of text of a given size and colour.
+priv fn say_text(mut v: ui.View<Msg>, key: str, s: str, size: f32, color: ui.Color, w: ui.Sizing, bold: bool) {
+    let font = ui.Font { size_pt: size, face: if bold { ui.FACE_MEDIUM } else { 0 }, explicit_face: bold }
+    let st = v.style(ui.Style { font, color: .Some(color) })
+    // Names come from disk. Control characters are dropped, as in the terminal.
+    v.text_box(key, terminal.sanitize(s), w, .Hug, st)
+}
+
+/// One line in a list row, cut off at the edge instead of wrapping.
+priv fn cell_text(mut v: ui.View<Msg>, key: str, s: str, size: f32, color: ui.Color, w: ui.Sizing, bold: bool) {
+    let font = ui.Font { size_pt: size, face: if bold { ui.FACE_MEDIUM } else { 0 }, explicit_face: bold }
+    let st = v.style(ui.Style { font, color: .Some(color), clip_children: true })
+    v.text_box(key, terminal.sanitize(s), w, .Fixed { pt: 18.0 }, st)
+}
+
+priv fn verdict_color(l: Colors, v: Option<Verdict>) -> ui.Color {
+    match v { .Some(.Safe) => l.good, .Some(.Check) => l.warn, _ => l.muted }
+}
+
+priv fn draw_side(w: Win, l: Colors, mut v: ui.View<Msg>) {
+    let panel = v.style(ui.Style { bg: .Some(l.side), pad: ui.Insets { left: 10.0, top: 40.0, right: 10.0, bottom: 14.0 } })
+    v.col("side", ui.Box { style: panel, w: .Fixed { pt: 220.0 }, h: .Fill, gap: 4.0 }) { mut v =>
+        let on = v.style(ui.Style { bg: .Some(l.line), radius: 7.0, pad: ui.Insets.xy(10.0, 7.0) })
+        let off = v.style(ui.Style { hover_bg: .Some(ui.Color.over_srgb(l.side, l.text, 0.06)), radius: 7.0, pad: ui.Insets.xy(10.0, 7.0) })
+        let pages: Vec<Page> = [.Home, .Folders, .Worktrees, .Branches, .Containers, .Processes, .Space, .Search]
+        for i in 0..pages.len() {
+            let p = pages[i]
+            v.col_ix(i, ui.Box { style: if w.s.page == p { on } else { off }, gap: 2.0 }) { mut v =>
+                v.on_click(Msg.Go { page: p })
+                say_text(mut v, "name", page_name(p), 14.0, l.text, .Fill, w.s.page == p)
+                let note = status(w.s, p, 0)
+                if note != "" { say_text(mut v, "note", note, 11.0, l.muted, .Fill, false) }
+            }
+        }
+    }
+}
+
+priv fn action(mut v: ui.View<Msg>, key: str, label: str, kind: ui.kit.ButtonKind, move msg: Msg) {
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind, size: .Sm }, THEME, move msg)
+}
+
+/// The dashboard: one tile a figure, with a bar where there is a whole to compare with.
+priv fn draw_tiles_window(s: Screen, l: Colors, mut v: ui.View<Msg>) {
+    let tile = v.style(ui.Style { bg: .Some(l.panel), radius: 9.0, pad: ui.Insets.xy(16.0, 13.0) })
+    let track = v.style(ui.Style { bg: .Some(l.line), radius: 4.0, clip_children: true })
+    let fill = v.style(ui.Style { bg: .Some(l.accent), radius: 4.0 })
+    let shown = tiles(s)
+    v.row("tiles", ui.Box { gap: 10.0 }) { mut v =>
+        for i in 0..shown.len() {
+            let t = shown[i]
+            v.col_ix(i, ui.Box { style: tile, w: .Fill, h: .Fixed { pt: 104.0 }, gap: 5.0 }) { mut v =>
+                cell_text(mut v, "name", t.name, 12.0, l.muted, .Fill, false)
+                say_text(mut v, "value", t.value, 19.0, l.text, .Fill, true)
+                if t.full is .Some(f) {
+                    v.row("track", ui.Box { style: track, h: .Fixed { pt: 8.0 } }) { mut v =>
+                        v.col("fill", ui.Box { style: fill, w: .Fixed { pt: f * BAR_W }, h: .Fill }) { mut v => v.spacer("s", .Fill, .Fill) }
+                    }
+                }
+                cell_text(mut v, "note", t.note, 11.0, l.muted, .Fill, false)
+            }
+        }
+    }
+    let apps = top_apps(s.mac)
+    if apps != "" { cell_text(mut v, "apps", apps, 12.0, l.muted, .Fill, false) }
+}
+
+priv fn draw_folder_bar(w: Win, l: Colors, mut v: ui.View<Msg>) {
+    let s = w.s
+    let running = s.progress[page_index(.Folders)].state is .Running
+    if s.scan is .None && !running {
+        let box = v.style(ui.Style { bg: .Some(l.panel), border: .Some(l.line), border_w: 1.0, radius: 7.0 })
+        v.col("placebox", ui.Box { style: box }) { mut v =>
+            v.field("place", "Another folder, such as ~/Movies", w.place, ui.FieldSpec {}, { move text => Msg.Typed { text } })
+            v.on_key(.Enter, ui.Mods {}, Msg.Submit)
+        }
+    }
+    if s.scan is .Some(_) {
+        v.row("lenses", ui.Box { gap: 6.0 }) { mut v =>
+            for i in 0..LENSES.len() { action(mut v, "lens$i", lens_name(LENSES[i]), if s.lens == LENSES[i] { .Secondary } else { .Ghost }, Msg.Look { lens: LENSES[i] }) }
+        }
+    }
+    cell_text(mut v, "words", scan_words(s), 12.0, l.muted, .Fill, false)
+    v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+        if s.ticked.len() > 0 { action(mut v, "clean", "Review and clean up ${s.ticked.len()}", .Secondary, Msg.Review) }
+        if running { action(mut v, "stop", "Stop", .Secondary, Msg.StopScan); return }
+        if s.scan is .Some(x) {
+            if s.lens is .Inside && s.here != x.root { action(mut v, "up", "Up to ${ui.tokens.fit(base_name(parent_of(s.here)), 24, .Middle)}", .Secondary, Msg.Up) }
+            if s.lens is .Leftovers { action(mut v, "safe", "Tick all safe", .Secondary, Msg.MarkSafe) }
+            action(mut v, "brief", if s.ticked.len() > 0 { "Copy brief for ${s.ticked.len()} ticked" } else { "Copy brief for the top 25" }, .Secondary, Msg.Brief)
+            action(mut v, "again", "Scan again", .Secondary, Msg.Refresh)
+            action(mut v, "else", "Scan elsewhere", .Ghost, Msg.Elsewhere)
+        } else {
+            action(mut v, "go", "Scan the typed folder", .Secondary, Msg.Submit)
+            action(mut v, "pick", "Choose a folder...", .Secondary, Msg.PickFolder)
+        }
+    }
+}
+
+priv fn draw_home_window(w: Win, l: Colors, mut v: ui.View<Msg>) {
+    draw_tiles_window(w.s, l, mut v)
+    say_text(mut v, "title", "What would you like to look at?", 17.0, l.text, .Fill, true)
+    let card = v.style(ui.Style { bg: .Some(l.panel), hover_bg: .Some(ui.Color.over_srgb(l.panel, l.text, 0.05)), radius: 9.0, pad: ui.Insets.xy(16.0, 9.0) })
+    v.scroll("cards", ui.Box { h: .Fill, gap: 7.0 }) { mut v =>
+        for i in 0..PAGES.len() {
+            let p = PAGES[i]
+            v.row_ix(i, ui.Box { style: card, gap: 12.0, align: .Center }) { mut v =>
+                v.on_click(Msg.Go { page: p })
+                v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+                    say_text(mut v, "name", page_name(p), 15.0, l.text, .Fill, true)
+                    say_text(mut v, "hint", page_hint(p), 12.0, l.muted, .Fill, false)
+                }
+                say_text(mut v, "state", status(w.s, p, 0), 12.0, l.muted, .Fixed { pt: 190.0 }, false)
+            }
+        }
+    }
+    v.row("homebar", ui.Box { gap: 8.0 }) { mut v => action(mut v, "survey", "Find space to free", .Secondary, Msg.Survey); action(mut v, "brief", "Copy brief for agents", .Secondary, Msg.Brief) }
+}
+
+priv fn draw_bar(w: Win, l: Colors, mut v: ui.View<Msg>) {
+    let s = w.s
+    if s.page is .Folders { draw_folder_bar(w, l, mut v); return }
+    if has_verdicts(s.page) {
+        v.row("views", ui.Box { gap: 6.0 }) { mut v =>
+            for i in 0..4 {
+                let name = match VIEWS[i] { .None => "All", .Some(.Safe) => "Safe", .Some(.Check) => "Check", .Some(.Keep) => "In use" }
+                action(mut v, "view$i", "$name ${count_of(s, s.page, VIEWS[i])}", if s.only == VIEWS[i] { .Secondary } else { .Ghost }, Msg.Show { only: VIEWS[i] })
+            }
+        }
+    }
+    v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+        if can_clean(s.page) && s.ticked.len() > 0 { action(mut v, "clean", "Review and clean up ${s.ticked.len()}", .Secondary, Msg.Review) }
+        if has_verdicts(s.page) {
+            action(mut v, "safe", "Tick all safe", .Secondary, Msg.MarkSafe)
+            action(mut v, "brief", if s.ticked.len() > 0 { "Copy brief for ${s.ticked.len()} ticked" } else { "Copy brief for agents" }, .Secondary, Msg.Brief)
+        }
+        if s.page is .Worktrees && s.progress[1].state is .Done {
+            action(mut v, "measure", if s.measuring.state is .Running { "Measuring ${s.measuring.seen} of ${s.measuring.total}" } else { "Measure sizes" }, .Secondary, Msg.Measure)
+        }
+        if !(s.page is .Search) { action(mut v, "refresh", "Refresh", .Ghost, Msg.Refresh) }
+    }
+}
+
+priv fn draw_empty(s: Screen, l: Colors, mut v: ui.View<Msg>) {
+    let running = s.progress[page_index(s.page)].state is .Running
+    let text = if running { "Looking..." } else if s.page is .Search && s.found is .None { "Type words above and press Enter. Every word must appear in the note." } else { "Nothing here." }
+    say_text(mut v, "none", text, 13.0, l.muted, .Fill, false)
+}
+
+priv fn draw_rows(w: Win, l: Colors, mut v: ui.View<Msg>) {
+    let s = w.s
+    let row_on = v.style(ui.Style { bg: .Some(l.line), radius: 5.0, pad: ui.Insets.xy(8.0, 0.0) })
+    let row_off = v.style(ui.Style { hover_bg: .Some(ui.Color.over_srgb(l.bg, l.text, 0.05)), radius: 5.0, pad: ui.Insets.xy(8.0, 0.0) })
+    let view = list_view(v)
+    let n = s.lines.len()
+    let top = clamp_top(w.top, n, view)
+    let first = (top / ROW_H).to_u64()
+    let end = std.num.min(n, first + (v.vp().h / ROW_H).to_u64() + 2)
+    let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * ROW_H - top, sticky: .None, count: n }
+    if n == 0 { v.col("empty", ui.Box { h: .Fill }) { mut v => draw_empty(s, l, mut v) }; return }
+    v.col("area", ui.Box { h: .Fill }) { mut v =>
+        v.list("rows", ui.Box { h: .Fill }, at) { mut v =>
+            for i in first..end {
+                let line = s.lines[i]
+                v.row_ix(i, ui.Box { style: if i == s.table.selected { row_on } else { row_off }, h: .Fixed { pt: ROW_H }, gap: 10.0, align: .Center }) { mut v =>
+                    v.on_click(Msg.Pick { row: i })
+                    if can_clean(s.page) {
+                        if line.plan is .Blocked { .. } { v.spacer("gap", .Fixed { pt: 24.0 }, .Fixed { pt: 16.0 }) }
+                        else {
+                            v.row("tick", ui.Box { w: .Fixed { pt: 24.0 } }) { mut v =>
+                                ui.kit.checkbox(mut v, "box", "", if s.ticked.contains(line.key) { .Checked } else { .Unchecked }, Msg.Toggle { row: i }, THEME)
+                            }
+                        }
+                    }
+                    if line.verdict is .Some(x) { cell_text(mut v, "verdict", verdict_name(x), 12.0, verdict_color(l, line.verdict), .Fixed { pt: 46.0 }, true) }
+                    else if s.page is .Folders && s.scan is .Some(_) { v.spacer("noverdict", .Fixed { pt: 46.0 }, .Fixed { pt: 16.0 }) }
+                    cell_text(mut v, "name", ui.tokens.fit(line.name, 50, .Middle), 13.0, l.text, .Fixed { pt: 370.0 }, false)
+                    cell_text(mut v, "size", line.size, 12.0, l.muted, .Fixed { pt: 76.0 }, false)
+                    cell_text(mut v, "note", line.note, 12.0, l.muted, .Fill, false)
+                }
+            }
+        }
+    }
+    // Attaches to the column just closed. Inside it, this call would do nothing.
+    v.on_input({ move e => if e.kind is .Wheel { dy, .. } { ui.Reply.Send(Msg.Wheel { dy, view }) } else { ui.Reply.Pass } })
+}
+
+priv fn draw_detail(w: Win, l: Colors, mut v: ui.View<Msg>) {
+    let s = w.s
+    let panel = v.style(ui.Style { bg: .Some(l.panel), radius: 9.0, pad: ui.Insets.xy(14.0, 10.0) })
+    v.scroll("detail", ui.Box { style: panel, h: .Fixed { pt: 150.0 }, gap: 5.0 }) { mut v =>
+        if s.lines.get_view(s.table.selected) is .Some(line) {
+            say_text(mut v, "head", line.name, 14.0, l.text, .Fill, true)
+            say_text(mut v, "note", line.note, 12.0, l.muted, .Fill, false)
+            match line.plan {
+                .Ready { target } => {
+                    say_text(mut v, "cost", "Clean up: ${consequence(target)}", 12.0, l.text, .Fill, false)
+                    say_text(mut v, "cmd", std.text.join([spelled(c) for c in commands(target)], " && "), 11.0, l.muted, .Fill, false)
+                },
+                .Blocked { why } => if can_clean(s.page) && why != "" && why != line.note { say_text(mut v, "why", "Can't be cleaned up: $why", 12.0, l.warn, .Fill, false) },
+            }
+            for i in 0..line.detail.len() { say_text(mut v, "d$i", line.detail[i], 12.0, l.muted, .Fill, false) }
+        }
+        for i in 0..s.map.problems.len() { say_text(mut v, "p$i", "Could not read: ${s.map.problems[i]}", 12.0, l.bad, .Fill, false) }
+    }
+}
+
+priv fn draw_review(w: Win, l: Colors, mut v: ui.View<Msg>) {
+    let s = w.s
+    let (title, note) = cleanup_words(s, "")
+    say_text(mut v, "title", title, 20.0, l.text, .Fill, true)
+    say_text(mut v, "sub", note, 13.0, l.muted, .Fill, false)
+    let item = v.style(ui.Style { bg: .Some(l.panel), radius: 7.0, pad: ui.Insets.xy(12.0, 8.0) })
+    v.scroll("chores", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+        for i in 0..s.chores.len() {
+            let c = s.chores[i]
+            v.col_ix(i, ui.Box { style: item, gap: 3.0 }) { mut v =>
+                let mark = match c.state { .Idle => "", .Running => "Working: ", .Done => if c.failed == "" { "Done: " } else { "Left alone: " } }
+                let ink = if !(c.state is .Done) { l.text } else if c.failed == "" { l.good } else { l.bad }
+                say_text(mut v, "name", "$mark${c.name}   ${if c.bytes > 0 { human(c.bytes) } else { "" }}", 13.0, ink, .Fill, true)
+                say_text(mut v, "why", if c.failed != "" { c.failed.clone() } else { consequence(c.target) }, 12.0, l.muted, .Fill, false)
+                say_text(mut v, "cmd", std.text.join([spelled(k) for k in commands(c.target)], " && "), 11.0, l.muted, .Fill, false)
+            }
+        }
+    }
+    v.row("choice", ui.Box { gap: 10.0 }) { mut v =>
+        match s.cleanup {
+            .Reviewing => {
+                action(mut v, "no", "Cancel", .Secondary, Msg.Cancel)
+                action(mut v, "yes", "Clean up ${s.chores.len()}", .Danger, Msg.Confirm)
+            },
+            .Working => action(mut v, "stop", "Stop after this one", .Secondary, Msg.Cancel),
+            .Over => action(mut v, "back", "Back to the list", .Secondary, Msg.Cancel),
+            _ => {},
+        }
+    }
+}
+
+priv fn draw_window(w: Win, mut v: ui.View<Msg>) {
+    let l = look()
+    let root = v.style(ui.Style { bg: .Some(l.bg) })
+    v.row("root", ui.Box { style: root, h: .Fill }) { mut v =>
+        draw_side(w, l, mut v)
+        v.col("main", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(20.0) }) { mut v =>
+            if !(w.s.cleanup is .Off) { draw_review(w, l, mut v) }
+            else if w.s.page is .Home { draw_home_window(w, l, mut v) }
+            else {
+                v.row("top", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                    say_text(mut v, "title", page_name(w.s.page), 20.0, l.text, .Fixed { pt: 200.0 }, true)
+                    say_text(mut v, "state", status(w.s, w.s.page, 0), 12.0, l.muted, .Fill, false)
+                }
+                if w.s.page is .Search {
+                    let box = v.style(ui.Style { bg: .Some(l.panel), border: .Some(l.line), border_w: 1.0, radius: 7.0 })
+                    v.col("querybox", ui.Box { style: box }) { mut v =>
+                        v.field("query", "Search notes", w.query, ui.FieldSpec {}, { move text => Msg.Typed { text } })
+                        v.on_key(.Enter, ui.Mods {}, Msg.Submit)
+                    }
+                }
+                draw_bar(w, l, mut v)
+                draw_rows(w, l, mut v)
+                draw_detail(w, l, mut v)
+            }
+            if w.s.hint != "" { say_text(mut v, "hint", w.s.hint, 13.0, l.accent, .Fill, true) }
+        }
+    }
+    keys(w, mut v)
+}
+
+/// The same keys as the terminal, where they make sense in a window.
+priv fn keys(w: Win, mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Char { ch: 'q' }, cmd, Msg.Leave)
+    v.key(.Char { ch: 'w' }, cmd, Msg.Leave)
+    if !(w.s.cleanup is .Off) { v.key(.Escape, none, Msg.Cancel); return }
+    for i in 0..PAGES.len() { v.key(.Char { ch: '1' + i.to_u32() }, cmd, Msg.Go { page: PAGES[i] }) }
+    v.key(.Char { ch: '0' }, cmd, Msg.Go { page: .Home })
+    v.key(.Escape, none, Msg.Go { page: .Home })
+    v.key(.Char { ch: 'r' }, cmd, Msg.Refresh)
+    if w.s.page is .Home { return }
+    let view = list_view(v)
+    v.key(.Down, none, Msg.Step { down: true, view })
+    v.key(.Up, none, Msg.Step { down: false, view })
+    if w.s.page is .Folders && w.s.scan is .Some(_) { v.key(.Enter, none, Msg.Open { row: w.s.table.selected }); v.key(.Up, cmd, Msg.Up) }
+    if can_clean(w.s.page) { v.key(.Space, none, Msg.Toggle { row: w.s.table.selected }) }
+}
+
+/// Opens the window and works in the background, like `show`. Returns false if no window can open.
+pub fn show_window(home: str, root: str, scratch: str) -> bool needs { Probe, Remover, Desk, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, std.os.Libc, std.os.ExitCleanup } {
+    let inbox = std.sync.Channel.unbounded<Msg>()
+    defer std.sync.Channel.release(inbox)
+    let jobs = std.sync.Channel.unbounded<Job>()
+    defer std.sync.Channel.release(jobs)
+    // Anything sent here ends the running scan.
+    let stop = std.sync.Channel.unbounded<bool>()
+    defer std.sync.Channel.release(stop)
+    // Holds one entry while a removal is under way.
+    let cleaning = std.sync.Channel.unbounded<bool>()
+    defer std.sync.Channel.release(cleaning)
+    provide { Bell.Silent } { scope {
+        let workers = [fork { work(jobs, inbox, home, root, stop) } for _ in 0..PAGES.len()]
+        let first = Win { s: Screen { home: home.clone(), root: root.clone() } }
+        // The window cannot start a job before its first event, and these figures take a few milliseconds.
+        first.s.mac = read_mac(home)
+        let status = ui.run(
+            "tidy", 1180.0, 760.0, move first,
+            { w, mut v => draw_window(w, mut v) },
+            { mut w, move m, move cmds => { w.turn(move m, mut cmds, inbox, jobs, cleaning); move cmds } },
+        )
+        if status == 0 {
+            // Closing the window stops after the current removal, never in the middle of it.
+            while cleaning.len() > 0 {
+                let .Ok(m) = try inbox.recv() else { break }
+                if m is .Cleaned { .. } { let _ = cleaning.try_recv() }
+            }
+            try { std.sys.Fs.remove_tree(scratch)? } catch {
+                std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("tidy: could not remove its temporary folder $path"),
+            }
+            std.os.exit(0)
+        }
+        std.sync.Channel.close(jobs)
+        for w in move workers { std.tasks.Task.join_ok(move w) }
+    } }
+    false
+}

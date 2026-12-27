@@ -1,0 +1,131 @@
+/// The plain-text summary.
+namespace tidy
+
+pub fn human(n: u64) -> str {
+    let units: [str; 5] = ["B", "KB", "MB", "GB", "TB"]
+    let scale: u64 = 1
+    let i: u64 = 0
+    while i < 4 && n / scale >= 1024 { scale *= 1024; i += 1 }
+    let whole = n / scale
+    if i < 3 || whole >= 100 { return "$whole ${units[i]}" }
+    "$whole.${(n % scale) * 10 / scale} ${units[i]}"
+}
+
+/// `s` cut to fit and padded to `width`, always leaving a gap before the next column.
+pub fn cell(s: str, width: u64) -> str {
+    let out = ""
+    let shown = ui.tokens.fit(s, width - 1, .Middle)
+    out.push(shown)
+    for _ in shown.str_width()..width { out.push(" ") }
+    out
+}
+
+pub fn short(path: str, home: str) -> str { if is_within(path, home) { "~${path[home.len()..]}" } else { path.clone() } }
+
+/// Quotes `s` for a shell.
+pub fn quote(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
+
+/// The command that would remove a safe worktree.
+pub fn removal(w: Worktree) -> Option<str> {
+    if !(w.call.verdict is .Safe) { return .None }
+    if plan_tree(w, true) is .Ready { target } { .Some(std.text.join([spelled(c) for c in commands(target)], " && ")) } else { .None }
+}
+
+@derive(Copy)
+struct Tally { count: u64 = 0, bytes: u64 = 0 }
+
+priv fn tally(m: Workspace, repo: str, v: Verdict) -> Tally {
+    let t = Tally {}
+    for w in m.worktrees {
+        if w.repo == repo && w.call.verdict == v {
+            t.count += 1
+            if w.usage is .Some(u) { t.bytes += u.own }
+        }
+    }
+    t
+}
+
+pub fn verdict_name(v: Verdict) -> str { match v { .Keep => "keep", .Check => "check", .Safe => "safe" } }
+
+pub fn summary(m: Workspace, home: str, sized: bool) -> str {
+    let o = "\n${cell("REPOSITORY", 34)}${cell("KEEP", 16)}${cell("CHECK", 16)}${cell("SAFE", 16)}BRANCHES (safe to delete / total)\n"
+    for repo in m.repos {
+        o.push(cell(short(repo, home), 34))
+        for v in [Verdict.Keep, Verdict.Check, Verdict.Safe] {
+            let t = tally(m, repo, v)
+            o.push(cell(if sized { "${t.count}  ${human(t.bytes)}" } else { "${t.count}" }, 16))
+        }
+        let total: u64 = 0
+        let safe: u64 = 0
+        for b in m.branches { if b.repo == repo { total += 1; if b.call.verdict is .Safe { safe += 1 } } }
+        o.push("$safe / $total\n")
+    }
+    o.push("\nCONTAINERS THAT NEED A LOOK\n")
+    for c in m.containers {
+        if c.call.verdict is .Check && c.state != "exited" {
+            o.push("  ${cell(c.name, 34)}${std.text.join(c.call.why, "; ")}\n")
+        }
+    }
+    let old: u64 = 0
+    for c in m.containers { if c.state == "exited" { old += 1 } }
+    o.push("  plus $old stopped\n")
+    if m.places.len() > 0 {
+        o.push("\nOTHER DEVELOPMENT SPACE\n")
+        for p in m.places { o.push("  ${cell(short(p.path, home), 48)}${cell(human(p.usage.own), 12)}${p.note}\n") }
+    }
+    if m.problems.len() > 0 {
+        o.push("\nCOULD NOT READ\n")
+        for p in m.problems { o.push("  $p\n") }
+    }
+    o
+}
+
+/// Every worktree with verdict `v`, with reasons and, when safe, the command to run.
+pub fn worktree_list(m: Workspace, home: str, v: Verdict) -> str {
+    let o = ""
+    for w in m.worktrees {
+        if w.call.verdict != v { continue }
+        let size = if w.usage is .Some(u) { human(u.own) } else { "" }
+        o.push("${cell(verdict_name(v), 7)}${cell(short(w.path, home), 60)}${cell(size, 10)}${std.text.join(w.call.why, "; ")}\n")
+        if removal(w) is .Some(cmd) { o.push("       $cmd\n") }
+    }
+    o
+}
+
+priv fn section(title: str, scan: Scan, picked: Vec<u64>, lens: Lens, home: str) -> str {
+    let ids = picked.clone()
+    ids.sort_by { a, b => measure_of(scan.items[b], lens).cmp(measure_of(scan.items[a], lens)) }
+    let o = "\n$title\n"
+    if ids.len() == 0 { o.push("  nothing over ${human(KEEP_BYTES)}\n") }
+    for i in 0..std.num.min(ids.len(), 25) {
+        let it = scan.items[ids[i]]
+        let why = if it.call is .Some(c) { "${verdict_name(c.verdict)}: ${std.text.join(c.why, "; ")}" } else { kind_note(it.kind) }
+        o.push("  ${cell(human(measure_of(it, lens)), 11)}${cell(short(it.path, home), 58)}$why\n")
+    }
+    if ids.len() > 25 { o.push("  and ${ids.len() - 25} more\n") }
+    o
+}
+
+/// A folder scan as text.
+pub fn scan_report(scan: Scan, m: Mac, home: str) -> str {
+    let o = ""
+    if m.disk_total is .Some(t) { o.push("Disk: ${human(m.disk_free)} free of ${human(t)}\n") }
+    if m.memory_total is .Some(t) { o.push("Memory: ${human(m.memory_used)} used of ${human(t)}, ${human(m.swap_used)} swapped\n") }
+    if scan.items.len() == 0 { o.push("Could not open ${scan.root}\n"); return o }
+    for it in scan.items { if it.path == scan.root { o.push("Scanned ${scan.root}: ${human(it.bytes)} in ${it.files} files\n") } }
+    if unseen(scan, m) is .Some(n) { o.push("Another ${human(n)} is in use where only macOS can look: locked folders, the Trash, Spotlight's index, swap\n") }
+    if scan.denied.len() > 0 {
+        o.push("${scan.denied.len()} folders could not be opened, such as:\n")
+        // Nearest the top first, because those can hide the most.
+        let shut = scan.denied.clone()
+        shut.sort_by { a, b => a.split("/").len().cmp(b.split("/").len()) }
+        for i in 0..std.num.min(shut.len(), 12) { o.push("  ${short(shut[i], home)}\n") }
+        o.push("To include them, allow your terminal (or Tidy) under System Settings > Privacy & Security > Full Disk Access\n")
+    }
+    o.push(section("BIGGEST", scan, inside(scan, scan.root), .Inside, home))
+    o.push(section("NEW OR CHANGED IN THE LAST DAY", scan, culprits(scan, .Day), .Day, home))
+    o.push(section("NEW OR CHANGED THIS WEEK", scan, culprits(scan, .Week), .Week, home))
+    if scan.before > 0 { o.push(section("GROWN SINCE THE LAST SCAN, ${(scan.at - scan.before) / 60} MINUTES EARLIER", scan, culprits(scan, .Grown), .Grown, home)) }
+    o.push(section("LEFTOVERS THAT COULD GO", scan, leftovers(scan, home), .Leftovers, home))
+    o
+}

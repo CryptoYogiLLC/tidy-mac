@@ -1,0 +1,181 @@
+/// The only code that changes anything. It takes a `Target`, never a free-form command, looks at
+/// the item again first, and stops if anything differs from what was reviewed.
+namespace tidy
+
+pub shareable service Remover {
+    fn run(c: Command) fails { Refused };
+    fn note(line: str) fails { Refused };
+}
+
+/// Every command cleanup can run, by shape. A second lock behind `commands`.
+pub fn is_cleanup(c: Command) -> bool {
+    let a = c.args
+    match c.program {
+        "/usr/bin/trash" => a.len() == 2 && a[0] == "-s" && a[1].starts_with("/"),
+        "git" => (a.len() == 5 && a[0] == "-C" && a[2] == "worktree" && a[3] == "remove" && a[4].starts_with("/"))
+            || (a.len() == 6 && a[0] == "-C" && a[2] == "branch" && a[3] == "-D" && a[4] == "--" && a[5] != ""),
+        "docker" => a.len() == 4 && a[0] == "--context" && (a[2] == "stop" || a[2] == "rm") && a[3] != "" && !a[3].starts_with("-"),
+        "npm" => a.len() == 3 && a[0] == "cache" && a[1] == "clean" && a[2] == "--force",
+        "pnpm" => a.len() == 2 && a[0] == "store" && a[1] == "prune",
+        _ => false,
+    }
+}
+
+// Deleting a large folder can take minutes, and stopping halfway would be worse than waiting.
+const REMOVE_TIMEOUT_NS: u64 = 1_800_000_000_000
+
+pub layer Remover.Live(move log: str, move environment: Vec<str>, move search_path: str): Remover needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    fn run(c: Command) fails { Refused } {
+        if !is_cleanup(c) { fail .NotAllowed(spelled(c)) }
+        let cmd = std.sys.Command { args: c.args.clone(), timeout_ns: REMOVE_TIMEOUT_NS, env: .Some(environment.clone()), ..std.sys.command(locate(c.program, search_path)) }
+        try { let _ = std.sys.Process.run(cmd)? } catch {
+            std.sys.Nonzero { output } => fail .Failed(output.stderr.trim().clone()),
+            std.sys.IoError { path, .. } => fail .Failed("could not run $path"),
+        }
+    }
+
+    fn note(line: str) fails { Refused } {
+        try {
+            let fd = std.sys.Fs.open(log, .Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            // Folder names can be private, so only this user may read the log.
+            std.os.fchmod(std.os.Fd.borrow(fd).raw_fd(), 0o600)?
+            std.sys.Fs.write_all(fd, "$line\n")?
+        } catch {
+            std.sys.IoError { path, .. } => fail .Failed("could not write the log at $path"),
+            std.os.Errno { .. } => fail .Failed("could not make the log private"),
+        }
+    }
+}
+
+priv fn refuse(why: str) fails { Refused } { fail .Failed("left alone: $why") }
+
+/// Fails unless `path` is still there and leads straight to itself, not through a link.
+priv fn same_place(path: str) needs { Probe } fails { Refused } {
+    let .Some(real) = Probe.real(path) else { refuse("it no longer exists")?; return }
+    if real != path { refuse("its path leads somewhere else: $real")? }
+}
+
+/// Fails if part of a folder could not be read, or holds a virtual disk.
+priv fn all_seen(d: Dig) fails { Refused } {
+    if d.denied.len() + d.sum.denied > 0 { refuse("macOS did not let tidy look at everything inside it")? }
+    for x in d.items { if x.kind is .Machine { refuse("${x.path} is a virtual disk")? } }
+}
+
+/// The verdict on a checkout that is about to go, or a failure when it has to stay.
+priv fn still_removable(l: Look) -> Call fails { Refused } {
+    if l.lonely { refuse("${l.path} may hold commits or stashes that exist nowhere else")? }
+    let now = judge_alone(l)
+    if now.verdict is .Keep { refuse("${l.path}: ${std.text.join(now.why, "; ")}")? }
+    now
+}
+
+/// Fails if a folder or file differs from what the scan saw.
+priv fn unchanged(t: Target) needs { Probe, std.tasks.Tasks } fails { Refused } {
+    let .Folder { path, folder, safe, at, files, bytes, checkouts, twins } = t else { return }
+    let again = "it changed since the scan; scan again"
+    // With the clock set to a day after the scan, "new today" means "changed since the scan".
+    let clock = at + 86_400
+    if !folder {
+        let .Some(up) = Probe.peek(parent_of(path), [], clock) else { refuse("could not look at it")?; return }
+        for f in up.big { if f.path == path && f.bytes == bytes && f.fresh[0] == 0 { return } }
+        refuse(again)?
+    }
+    let .Some(d) = Probe.dig(path, [], clock) else { refuse("could not look inside it")?; return }
+    all_seen(d)?
+    if d.sum.files != files || d.sum.bytes != bytes || d.sum.fresh[0] > 0 { refuse(again)? }
+    let reviewed: Map<str, Call> = Map.new()
+    for c in checkouts { reviewed.insert(c.0.clone(), c.1.clone()) }
+    for x in d.items {
+        if x.kind is .Checkout && !reviewed.contains(x.path) { refuse("${x.path} is a repository the scan did not see")? }
+    }
+    for x in look_at_checkouts([c.0.clone() for c in checkouts]) {
+        let l = x.0
+        let now = still_removable(l)?
+        let worse = now.verdict is .Check && reviewed.get_cloned(l.path) != .Some(now.clone())
+        if worse { refuse("${l.path}: ${std.text.join(now.why, "; ")}")? }
+        if safe && l.tree.is_main && !has_twin(l, twins, Probe.now()) { refuse("${l.path} is now the only copy on this Mac")? }
+    }
+}
+
+/// Looks at `t` again and fails unless the same plan would still be made.
+pub fn recheck(t: Target) needs { Probe, std.tasks.Tasks } fails { Refused } {
+    match t {
+        .Tree { repo, path, safe, missing, .. } => {
+            if !missing { same_place(path)? }
+            let r = open_repo(repo)
+            if r.problem != "" { refuse(r.problem)? }
+            let m = Workspace { worktrees: list_worktrees(r)? }
+            let at: Option<u64> = .None
+            for i in 0..m.worktrees.len() {
+                if m.worktrees[i].path == path { at = .Some(i) }
+                else if is_within(m.worktrees[i].path, path) { refuse("another worktree is inside it")? }
+            }
+            let .Some(i) = at else { refuse("Git no longer lists it")?; return }
+            m.worktrees[i] = inspect_worktree(r, m.worktrees[i], Probe.now())
+            if m.worktrees[i].missing != missing { refuse("its folder came or went since the review")? }
+            m.processes = find_processes(mut m.problems)
+            let listed = m.problems.len() == 0
+            m.processes_known = find_containers(mut m.containers, mut m.problems) && listed
+            link(mut m)
+            match plan_tree(m.worktrees[i], m.processes_known) {
+                .Blocked { why } => refuse(why)?,
+                .Ready { target } => if target is .Tree { safe: still, .. } {
+                    if safe && !still { refuse("no longer safe: ${std.text.join(m.worktrees[i].call.why, "; ")}")? }
+                },
+            }
+            if missing { return }
+            let .Some(d) = Probe.dig(path, [], 0) else { refuse("could not look inside it")?; return }
+            all_seen(d)?
+            let inner = [x.path.clone() for x in d.items if x.kind is .Checkout && x.path != path]
+            for x in look_at_checkouts(inner) { let _ = still_removable(x.0)? }
+        },
+        .Twig { repo, name, head } => {
+            let r = open_repo(repo)
+            if r.problem != "" { refuse(r.problem)? }
+            for b in list_branches(r, Probe.now())? {
+                if b.name != name { continue }
+                if b.head != head { refuse("it has new commits")? }
+                if plan_branch(inspect_branch(r, b)) is .Blocked { why } { refuse(why)? }
+                return
+            }
+            refuse("it no longer exists")?
+        },
+        .Box { context, id, name, stuck } => {
+            let found: Vec<Container> = []
+            let problems: Vec<str> = []
+            let _ = find_containers(mut found, mut problems)
+            for c in found {
+                if c.context != context || c.id != id { continue }
+                if plan_container(c) is .Blocked { why } { refuse(why)? }
+                if !stuck && c.state == "restarting" { refuse("it started again")? }
+                return
+            }
+            refuse("$name no longer exists")?
+        },
+        .Folder { path, .. } => {
+            let why = protected(path, Probe.home())
+            if why != "" { refuse(why)? }
+            same_place(path)?
+            let problems: Vec<str> = []
+            for p in find_processes(mut problems) { if is_within(p.cwd, path) { refuse("in use by ${p.name} ${p.pid}")? } }
+            if problems.len() > 0 { refuse("could not see what is running")? }
+            let boxes: Vec<Container> = []
+            if !find_containers(mut boxes, mut problems) { refuse("Docker did not answer")? }
+            for c in boxes { if c.uses(path) && !c.is_stopped() { refuse("container ${c.name} uses it")? } }
+            unchanged(t)?
+        },
+        .NpmCache | .PnpmStore => {},
+    }
+}
+
+/// Checks, logs, then removes. The log line comes first, so a removal is never unrecorded.
+pub fn clean_up(t: Target, bytes: u64) needs { Probe, Remover, std.tasks.Tasks } fails { Refused } {
+    recheck(t)?
+    let steps = [spelled(c) for c in commands(t)]
+    Remover.note("${Probe.now()}\t${std.text.join(steps, " && ")}\tundo: ${undo(t)}")?
+    for c in commands(t) { Remover.run(c)? }
+    // The Trash still holds what went there, so only what is really gone counts as freed.
+    let kept = match t { .Tree { .. } | .Folder { .. } => true, _ => false }
+    if bytes > 0 && !kept { Remover.note("${Probe.now()}\tfreed\t$bytes")? }
+}

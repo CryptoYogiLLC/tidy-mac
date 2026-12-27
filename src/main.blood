@@ -1,0 +1,156 @@
+namespace tidy
+
+/// Shows which worktrees, branches and containers are in use. Changes nothing unless you
+/// tick items on the screen, review the commands and press y.
+@derive(cli.Command)
+struct Args {
+    @cli.Command(help: "Print everything as JSON, for agents and scripts")
+    json: bool,
+    @cli.Command(help: "Measure disk space too (slower)")
+    sizes: bool,
+    @cli.Command(help: "List worktrees that are: safe, check or keep", default: "")
+    list: str,
+    @cli.Command(help: "Open the interactive screen (also what happens with no options)")
+    ui: bool,
+    @cli.Command(help: "Print a text summary instead of opening the screen")
+    summary: bool,
+    @cli.Command(help: "Print a brief asking an agent to review everything that needs a look")
+    brief: bool,
+    @cli.Command(help: "Open the Mac window instead of the terminal screen")
+    window: bool,
+    @cli.Command(help: "Measure a folder, or / for the whole disk: what is big, new and left over", default: "")
+    scan: str,
+    @cli.Command(help: "Folder that holds your repositories (default: the first of ~/Projects, ~/Developer, ~/Code, ~/src and similar that exists)", default: "")
+    root: str,
+}
+
+priv fn verdict_of(name: str) -> Option<Verdict> {
+    match name { "safe" => .Some(.Safe), "check" => .Some(.Check), "keep" => .Some(.Keep), _ => .None }
+}
+
+/// Where people usually keep repositories, including the folder the Cursor editor makes. Falls back
+/// to the home folder.
+priv fn projects_folder(home: str) -> str needs { std.sys.Fs } {
+    for name in ["Projects", "projects", "Developer", "Code", "code", "src", "dev", "repos", "GitHub", "CursorProjects"] {
+        let dir = std.path.join(home, name)
+        if std.sys.Fs.exists(dir) ?? false { return dir }
+    }
+    home.clone()
+}
+
+priv fn inside_app() -> bool needs { std.sys.Env } {
+    let .Some(p) = std.os.argv0_bytes() else { return false }
+    std.bytes.Bytes.into_str_lossy(move p).contains(".app/Contents/MacOS/")
+}
+
+/// Opens the screen at once and works in the background. Returns false without a terminal.
+fn show(home: str, root: str, scratch: str) -> bool needs { Probe, Remover, Desk, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+    let config = tui.RunConfig { title: "tidy", tick_ms: 250 }
+    let rt = tui.Runtime.new<Msg>(100, 30, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let waker = wake.waker()
+    let inbox = std.sync.Channel.unbounded<Msg>()
+    defer std.sync.Channel.release(inbox)
+    let jobs = std.sync.Channel.unbounded<Job>()
+    defer std.sync.Channel.release(jobs)
+    // Anything sent here ends the running scan.
+    let stop = std.sync.Channel.unbounded<bool>()
+    defer std.sync.Channel.release(stop)
+    let s = Screen { home: home.clone(), root: root.clone() }
+    s.refresh_figures()
+    hand_over(mut s, jobs)
+    provide { Bell.Terminal(waker) } { scope {
+        // One worker each for the pages that can run at once, so a quick page never queues behind a slow one.
+        let workers = [fork { work(jobs, inbox, home, root, stop) } for _ in 0..PAGES.len()]
+        let status = tui.run(
+            mut rt, mut s, config, wake, inbox,
+            { mut s, mut v => s.draw(mut v) },
+            { mut s, move m => { let a = s.update(move m); hand_over(mut s, jobs); a } },
+            { mut s, ev, raw => { let a = s.key(ev, raw); hand_over(mut s, jobs); a } },
+        )
+        // Work still running only reads, so there is nothing to wait for.
+        if s.drawn {
+            // Exiting here skips the caller's cleanup of its own temporary folder.
+            try { std.sys.Fs.remove_tree(scratch)? } catch {
+                std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("tidy: could not remove its temporary folder $path"),
+            }
+            std.os.exit(if status == 0 { 0 } else { 1 })
+        }
+        std.sync.Channel.close(jobs)
+        for w in move workers { std.tasks.Task.join_ok(move w) }
+    } }
+    false
+}
+
+priv fn hand_over(mut s: Screen, jobs: std.sync.Channel<Job>) {
+    let ready = s.wanted
+    s.wanted = []
+    for j in move ready { let _ = jobs.send(move j) }
+}
+
+/// Scans `place` without a screen.
+priv fn scan_to_text(place: str, home: str) -> str needs { Probe, Desk, std.tasks.Tasks } {
+    let inbox = std.sync.Channel.unbounded<Msg>()
+    defer std.sync.Channel.release(inbox)
+    let stop = std.sync.Channel.unbounded<bool>()
+    defer std.sync.Channel.release(stop)
+    provide { Bell.Silent } { scan_place(place, inbox, stop) }
+    let scan = Scan { root: place.clone() }
+    while inbox.try_recv() is .Ok(m) {
+        if m is .Scanned { scan: x } { scan = x.clone() }
+        if m is .Judged { looks } { attach(mut scan, looks, home) }
+    }
+    scan_report(scan, read_mac(home), home)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, ui.WindowHost } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let search = "${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}:/opt/homebrew/bin:/usr/local/bin:/usr/sbin:$home/.local/bin"
+        let environment = safe_environment([(v.0.clone(), v.1.clone()) for v in std.sys.Env.vars()], search)
+        try {
+            let a = cli.parse<Args>(std.os.args())?
+            if a.list != "" && verdict_of(a.list) is .None {
+                std.sys.Stdio.eprintln("tidy: --list takes safe, check or keep")
+                return 2
+            }
+            let root = if a.root == "" { projects_folder(home) } else { a.root.clone() }
+            let scratch = std.r#test.TempDir.with_prefix("tidy")?
+            defer std.r#test.TempDir.close_quiet(move scratch)
+            provide {
+                std.tasks.PoolTasks,
+                Probe.Live(environment.clone(), search.clone(), home.clone(), scratch.path().clone()),
+                Remover.Live(log_path(home), environment.clone(), search.clone()),
+                Desk.Live(std.path.join(home, "Library/Logs/tidy-brief.md"), std.path.join(home, "Library/Application Support/tidy")),
+            } {
+                // Started from Finder or the Dock, the program sits inside an app bundle.
+                let bundled = inside_app()
+                if a.window || bundled {
+                    if show_window(home, root, scratch.path()) { return 0 }
+                    std.sys.Stdio.eprintln("tidy: could not open a window")
+                    return 1
+                }
+                if a.scan != "" {
+                    let place = clean_path(a.scan, home)
+                    if place == "" { std.sys.Stdio.eprintln("tidy: --scan takes a full path, such as /Applications"); return 2 }
+                    std.sys.Stdio.write_out(scan_to_text(place, home))?
+                    return 0
+                }
+                let plain = a.json || a.sizes || a.summary || a.brief || a.list != ""
+                if !plain && show(home, root, scratch.path()) { return 0 }
+                let m = scan(root)
+                if a.sizes {
+                    measure_all(mut m.worktrees)
+                    m.places = find_places(home)
+                }
+                let text = if a.brief { brief(to_check(m)) } else if a.json { std.json.encode(m) } else if verdict_of(a.list) is .Some(v) { worktree_list(m, home, v) } else { summary(m, home, a.sizes) }
+                std.sys.Stdio.write_out(text)?
+            }
+            0
+        } catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("tidy: failed at $path"); 1 }
+            u => cli.report(u)
+        }
+    }
+}

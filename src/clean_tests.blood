@@ -1,0 +1,80 @@
+namespace tidy
+
+priv fn tree() -> Worktree {
+    Worktree { repo: "/r", path: "/w x", branch: "b", merged: .Ancestor, changed: .Some(0), unpushed: .Some(0), idle_days: .Some(9) }
+}
+
+priv fn planned(move w: Worktree) -> Plan { w.call = judge_worktree(w); plan_tree(w, true) }
+
+priv fn script(p: Plan) -> str {
+    match p { .Ready { target } => std.text.join([spelled(c) for c in commands(target)], " && "), .Blocked { why } => "blocked: $why" }
+}
+
+test "worktrees go to the Trash, and only a missing one is cleared from Git" {
+    assert script(planned(tree())) == "/usr/bin/trash -s '/w x'"
+    assert script(planned(Worktree { missing: true, ..tree() })) == "git -C /r worktree remove '/w x'"
+    assert script(planned(Worktree { extras: [".local/"], ..tree() })) == "/usr/bin/trash -s '/w x'"
+}
+
+test "worktrees that must not be touched are blocked" {
+    let cases: Vec<Worktree> = [
+        Worktree { is_main: true, ..tree() },
+        Worktree { locked: true, ..tree() },
+        Worktree { processes: ["claude 1"], ..tree() },
+        Worktree { idle_days: .Some(0), ..tree() },
+        Worktree { stopped: 1, ..tree() },
+        Worktree { changed: .None, ..tree() },
+        Worktree { path: "/w\nx", ..tree() },
+        // Detached commits that exist nowhere else.
+        Worktree { branch: "", merged: .No, unpushed: .Some(2), ..tree() },
+        Worktree { branch: "", merged: .Unknown, unpushed: .None, ..tree() },
+    ]
+    for w in move cases { assert script(planned(move w)).starts_with("blocked") }
+    let w = tree()
+    w.call = judge_worktree(w)
+    assert plan_tree(w, false) is .Blocked { .. }
+}
+
+test "a branch with commits found nowhere else is blocked" {
+    let b = Branch { repo: "/r", name: "x", head: "abc", merged: .No, unpushed: .Some(1) }
+    b.call = judge_branch(b)
+    assert plan_branch(b) is .Blocked { .. }
+    b.unpushed = .None
+    assert plan_branch(b) is .Blocked { .. }
+    b.unpushed = .Some(0)
+    assert script(plan_branch(b)) == "git -C /r branch -D -- x"
+    assert undo(Target.Tree { repo: "/r", path: "/w", missing: true, safe: false, detached: "abc" }) == "git -C '/r' worktree add --detach '/w' abc"
+    assert undo(Target.Twig { repo: "/r", name: "x", head: "abc" }) == "git -C '/r' branch 'x' abc"
+}
+
+test "running containers are blocked and stuck ones are stopped first" {
+    let c = Container { context: "colima", id: "4f1c", name: "db", state: "running" }
+    assert plan_container(c) is .Blocked { .. }
+    c.state = "paused"
+    assert plan_container(c) is .Blocked { .. }
+    c.state = "exited"
+    assert script(plan_container(c)) == "docker --context colima rm 4f1c"
+    c.state = "restarting"
+    assert script(plan_container(c)) == "docker --context colima stop 4f1c && docker --context colima rm 4f1c"
+}
+
+test "every planned command passes the second lock, and nothing else does" {
+    let targets: Vec<Target> = [
+        Target.Tree { repo: "/r", path: "/w", missing: false, safe: false, detached: "" }, Target.Twig { repo: "/r", name: "x", head: "a" },
+        Target.Box { context: "c", id: "4f1c", name: "n", stuck: true }, Target.NpmCache, Target.PnpmStore,
+    ]
+    for t in targets { for c in commands(t) { assert is_cleanup(c) } }
+    let bad: Vec<Command> = [
+        Command { program: "rm", args: ["-rf", "/"] },
+        Command { program: "git", args: ["-C", "/r", "worktree", "remove", "--force", "/w"] },
+        Command { program: "git", args: ["-C", "/r", "push", "origin", "x"] },
+        Command { program: "docker", args: ["--context", "c", "rm", "-f"] },
+        Command { program: "docker", args: ["--context", "c", "volume", "prune"] },
+        Command { program: "/usr/bin/trash", args: ["-s", "relative"] },
+    ]
+    for c in bad { assert !is_cleanup(c) }
+}
+
+test "names a shell would misread are quoted" {
+    assert spelled(Command { program: "git", args: ["a/b-1.2", "x;rm", "a(b)", "*", ""] }) == "git a/b-1.2 'x;rm' 'a(b)' '*' ''"
+}

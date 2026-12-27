@@ -1,0 +1,233 @@
+namespace tidy
+
+priv fn blank() -> Screen { Screen { home: "/h", root: "/h" } }
+
+priv fn old() -> Worktree {
+    Worktree { repo: "/h/r", path: "/h/old", branch: "done", merged: .Ancestor, changed: .Some(0), unpushed: .Some(0), idle_days: .Some(9) }
+}
+
+priv fn press(code: u32) -> terminal.Event { terminal.Event.Key { code, mods: 0, kind: terminal.KEY_PRESS } }
+
+priv fn hit(mut s: Screen, code: u32) -> tui.Action { s.key(press(code), b"") }
+
+priv fn proc(cwd: str) -> Proc { Proc { pid: 7, name: "claude", cwd: cwd.clone(), memory: 5_000_000 } }
+
+test "opens on a menu and starts no work by itself" {
+    let s = blank()
+    let app = tui.TestApp.new<Msg>(130, 30)
+    app.draw { mut v => s.draw(mut v) }
+    assert app.contains("What would you like to look at?") && app.contains("Search notes")
+    assert s.wanted.len() == 0
+}
+
+test "choosing a page asks for its work once" {
+    let s = blank()
+    let _ = hit(mut s, '2')
+    assert s.page is .Worktrees && s.wanted.len() == 1
+    let _ = hit(mut s, terminal.KEY_ESCAPE)
+    let _ = hit(mut s, '2')
+    let _ = hit(mut s, 'r')
+    assert s.wanted.len() == 1
+    let _ = s.update(Msg.Finished { page: .Worktrees })
+    let _ = hit(mut s, 'r')
+    assert s.wanted.len() == 2
+}
+
+test "results show as they arrive, with the exact command" {
+    let s = blank()
+    let app = tui.TestApp.new<Msg>(130, 30)
+    let _ = hit(mut s, '2')
+    let _ = s.update(Msg.Live { processes: [proc("/h/busy/x")], containers: [], known: true, problems: [] })
+    let _ = s.update(Msg.Total { page: .Worktrees, count: 3 })
+    let _ = s.update(Msg.Tree { tree: old() })
+    let _ = s.update(Msg.Tree { tree: Worktree { path: "/h/busy", ..old() } })
+    app.draw { mut v => s.draw(mut v) }
+    assert app.contains("2 of 3") && app.contains("~/old") && app.contains("~/busy")
+    assert app.contains("trash -s /h/old")
+    let _ = hit(mut s, terminal.KEY_LEFT)
+    app.draw { mut v => s.draw(mut v) }
+    assert app.contains("in use by claude 7") && !app.contains("~/old")
+}
+
+test "nothing is safe when running programs could not be listed" {
+    let s = blank()
+    let _ = hit(mut s, '2')
+    let _ = s.update(Msg.Live { processes: [], containers: [], known: false, problems: ["could not list processes"] })
+    let _ = s.update(Msg.Tree { tree: old() })
+    let app = tui.TestApp.new<Msg>(130, 30)
+    app.draw { mut v => s.draw(mut v) }
+    assert app.contains("Safe 0") && app.contains("Check 1")
+}
+
+test "typing on the search page searches instead of quitting" {
+    let s = blank()
+    let _ = hit(mut s, '7')
+    let typed: Vec<u32> = ['q', '1', 'r']
+    for c in typed { assert hit(mut s, c) is .Redraw }
+    assert s.page is .Search && s.wanted.len() == 0
+    let _ = hit(mut s, terminal.KEY_ENTER)
+    assert s.asked == "q1r" && s.wanted.len() == 1
+}
+
+test "an older search cannot replace a newer one" {
+    let s = blank()
+    let _ = hit(mut s, '7')
+    let _ = hit(mut s, 'a')
+    let _ = hit(mut s, terminal.KEY_ENTER)
+    let _ = hit(mut s, terminal.KEY_ENTER)
+    let _ = s.update(Msg.Hits { serial: 1, found: Found { hits: [], searched: 1 } })
+    assert s.found is .None
+    let _ = s.update(Msg.Hits { serial: 2, found: Found { hits: [], searched: 2 } })
+    assert s.found is .Some(_)
+}
+
+test "sizes are measured only after the list is complete" {
+    let s = blank()
+    let _ = hit(mut s, '2')
+    let _ = s.update(Msg.Tree { tree: old() })
+    let _ = hit(mut s, 'm')
+    assert s.wanted.len() == 1
+    let _ = s.update(Msg.Finished { page: .Worktrees })
+    let _ = hit(mut s, 'm')
+    assert s.wanted.len() == 2
+    let _ = s.update(Msg.Size { path: "/h/old", usage: .Some(Usage { own: 2_147_483_648 }) })
+    let app = tui.TestApp.new<Msg>(130, 30)
+    app.draw { mut v => s.draw(mut v) }
+    assert app.contains("2.0 GB")
+}
+
+test "every page survives a tiny window" {
+    let pages: Vec<u32> = ['1', '2', '3', '4', '5', '6']
+    for c in pages {
+        let s = blank()
+        let _ = hit(mut s, c)
+        let app = tui.TestApp.new<Msg>(20, 5)
+        app.draw { mut v => s.draw(mut v) }
+        assert s.drawn && !(hit(mut s, terminal.KEY_DOWN) is .Quit)
+    }
+}
+
+priv fn ready() -> Screen {
+    let s = blank()
+    let _ = hit(mut s, '2')
+    let _ = s.update(Msg.Live { processes: [proc("/h/busy/x")], containers: [], known: true, problems: [] })
+    let _ = s.update(Msg.Tree { tree: old() })
+    let _ = s.update(Msg.Tree { tree: Worktree { path: "/h/notes", extras: [".local/"], ..old() } })
+    let _ = s.update(Msg.Tree { tree: Worktree { path: "/h/busy", ..old() } })
+    let _ = s.update(Msg.Finished { page: .Worktrees })
+    s.wanted = []
+    let _ = seen(mut s)
+    s
+}
+
+/// Draws once, as the real loop does between keys, and returns what is on screen.
+priv fn seen(mut s: Screen) -> str {
+    let app = tui.TestApp.new<Msg>(150, 34)
+    app.draw { mut v => s.draw(mut v) }
+    app.text()
+}
+
+test "tabs carry their numbers, and the footer names the keys" {
+    let s = ready()
+    let t = seen(mut s)
+    for want in ["0 Home", "1 Folder sizes", "2 Worktrees", "4 Containers", "7 Search notes", "left/right change view", "Space tick"] { assert t.contains(want) }
+}
+
+test "left and right change the view, Tab changes the page" {
+    let s = ready()
+    assert s.only is .None && s.lines.len() == 3
+    let _ = hit(mut s, terminal.KEY_RIGHT)
+    assert s.only == .Some(.Safe)
+    let _ = hit(mut s, terminal.KEY_LEFT)
+    let _ = hit(mut s, terminal.KEY_LEFT)
+    assert s.only == .Some(.Keep)
+    let _ = hit(mut s, terminal.KEY_TAB)
+    assert s.page is .Branches
+    let _ = s.key(terminal.Event.Key { code: terminal.KEY_TAB, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS }, b"")
+    assert s.page is .Worktrees
+    // Processes has no views, so the arrows move between pages there.
+    let _ = hit(mut s, '5')
+    let _ = hit(mut s, terminal.KEY_RIGHT)
+    assert s.page is .Space
+}
+
+test "an item in use cannot be ticked, and says why" {
+    let s = ready()
+    let _ = s.update(Msg.Toggle { row: 2 })
+    assert s.ticked.len() == 0 && seen(mut s).contains("Can't clean this up: in use by claude 7")
+}
+
+test "nothing is removed without y on the review page" {
+    let s = ready()
+    let _ = hit(mut s, 'y')
+    let _ = hit(mut s, 'c')
+    assert s.cleanup is .Off && s.wanted.len() == 0
+    let _ = hit(mut s, ' ')
+    let _ = hit(mut s, 'c')
+    assert s.cleanup is .Reviewing && seen(mut s).contains("/usr/bin/trash -s /h/old")
+    let _ = hit(mut s, terminal.KEY_ENTER)
+    let _ = hit(mut s, ' ')
+    assert s.cleanup is .Reviewing && s.wanted.len() == 0
+    let _ = hit(mut s, terminal.KEY_ESCAPE)
+    assert s.cleanup is .Off && s.page is .Worktrees && s.wanted.len() == 0
+}
+
+test "items run one at a time, and a refused one stays in the list" {
+    let s = ready()
+    let _ = hit(mut s, ' ')
+    let _ = hit(mut s, ' ')
+    let _ = hit(mut s, 'c')
+    let _ = hit(mut s, 'y')
+    assert s.wanted.len() == 1
+    // Quitting is not possible halfway through an item.
+    assert hit(mut s, 'q') is .Redraw
+    let _ = s.update(Msg.Cleaned { key: "/h/old", failed: "" })
+    assert s.wanted.len() == 2
+    let _ = s.update(Msg.Cleaned { key: "/h/notes", failed: "left alone: in use" })
+    assert s.cleanup is .Over && seen(mut s).contains("1 cleaned up, 1 left alone, 0 not started")
+    let _ = hit(mut s, terminal.KEY_ENTER)
+    let t = seen(mut s)
+    assert !t.contains("~/old") && t.contains("~/notes")
+}
+
+test "Esc stops before the next item" {
+    let s = ready()
+    let _ = hit(mut s, ' ')
+    let _ = hit(mut s, ' ')
+    let _ = hit(mut s, 'c')
+    let _ = hit(mut s, 'y')
+    let _ = hit(mut s, terminal.KEY_ESCAPE)
+    let _ = s.update(Msg.Cleaned { key: "/h/old", failed: "" })
+    // The one removal, and fresh dashboard figures afterwards.
+    assert s.cleanup is .Over && s.wanted.len() == 2 && s.wanted[1] is .Figures
+}
+
+test "tick all safe leaves out everything else" {
+    let s = ready()
+    let _ = hit(mut s, 's')
+    assert s.ticked.len() == 1 && s.ticked.contains("/h/old")
+    let _ = hit(mut s, 's')
+    assert s.ticked.len() == 0
+}
+
+test "an 80-column window still shows every tab and key" {
+    let s = ready()
+    let app = tui.TestApp.new<Msg>(80, 30)
+    app.draw { mut v => s.draw(mut v) }
+    for want in ["0 Home", "3 Branches", "7 Search", "In use 1", "[r Refresh]", "Space tick", "q quit"] { assert app.contains(want) }
+}
+
+test "a brief covers the ticked items, or everything to check" {
+    let s = ready()
+    let _ = hit(mut s, 'b')
+    let .Some(first) = s.wanted.get_view(0) else { fail std.NotFound {} }
+    assert first is .Copy { count: 1, .. }
+    let _ = hit(mut s, 's')
+    let _ = hit(mut s, ' ')
+    let _ = s.update(Msg.Toggle { row: 0 })
+    let _ = s.update(Msg.Toggle { row: 1 })
+    let _ = hit(mut s, 'b')
+    assert s.wanted.len() == 2
+    let _ = s.update(Msg.Copied { count: 2, failed: "" })
+    assert seen(mut s).contains("Copied a brief for 2 items")
+}

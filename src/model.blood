@@ -1,0 +1,110 @@
+/// Facts about the development machine, and the verdicts drawn from them. Plain data: nothing in
+/// this file, `judge.blood` or `parse.blood` declares `needs`, so the compiler refuses any host
+/// access from them.
+namespace tidy
+
+/// Whether a commit's work is already in the repository's default branch.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Merged {
+    /// Every commit is an ancestor of the default branch.
+    Ancestor,
+    /// Merging it would change nothing: the usual result of a squash merge.
+    Content,
+    No,
+    /// Git could not say. Never treated as merged.
+    Unknown,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Verdict { Keep, Check, Safe }
+
+/// A verdict and the reasons for it, most important first.
+@derive(Eq, Show, std.Json)
+pub struct Call { pub verdict: Verdict, pub why: Vec<str> }
+
+/// One working copy. `None` always means "could not be determined".
+@derive(Show, std.Json)
+pub struct Worktree {
+    pub repo: str = "",
+    pub path: str = "",
+    /// Empty when the worktree is on a detached commit.
+    pub branch: str = "",
+    pub head: str = "",
+    pub is_main: bool = false,
+    pub locked: bool = false,
+    /// Git still lists it, but its folder is gone.
+    pub missing: bool = false,
+    pub changed: Option<u64> = .None,
+    /// Ignored local settings such as `.env`.
+    pub secrets: Vec<str> = [],
+    /// Files Git was told not to check, so edits to them do not show up in `changed`.
+    pub hidden: u64 = 0,
+    pub submodules: u64 = 0,
+    /// Repositories inside it that Git ignores. Counted only when nothing else is in the way.
+    pub nested: u64 = 0,
+    /// Other ignored files that no build recreates.
+    pub extras: Vec<str> = [],
+    /// Commits on no remote branch.
+    pub unpushed: Option<u64> = .None,
+    pub merged: Merged = Merged.Unknown,
+    pub idle_days: Option<u64> = .None,
+    pub processes: Vec<str> = [],
+    pub running: u64 = 0,
+    pub stopped: u64 = 0,
+    pub usage: Option<Usage> = .None,
+    pub call: Call = Call { verdict: .Check, why: [] },
+}
+
+/// A local branch that no worktree has checked out.
+@derive(Show, std.Json)
+pub struct Branch {
+    pub repo: str = "",
+    pub name: str = "",
+    pub head: str = "",
+    pub is_default: bool = false,
+    pub checked_out: bool = false,
+    pub unpushed: Option<u64> = .None,
+    pub merged: Merged = Merged.Unknown,
+    pub idle_days: Option<u64> = .None,
+    pub call: Call = Call { verdict: .Check, why: [] },
+}
+
+/// A process and the folder it runs in. Arguments are never read, because they can hold secrets.
+@derive(Show, std.Json)
+pub struct Proc {
+    pub pid: u64,
+    pub parent: u64 = 0,
+    pub name: str = "",
+    pub cwd: str = "",
+    pub age_secs: u64 = 0,
+    pub memory: u64 = 0,
+}
+
+@derive(Show, std.Json)
+pub struct Container {
+    pub context: str = "",
+    pub id: str = "",
+    pub name: str = "",
+    pub image: str = "",
+    pub state: str = "",
+    pub project: str = "",
+    /// The Compose project's folder, or empty when it was not started by Compose.
+    pub dir: str = "",
+    pub dir_exists: bool = true,
+    /// Folders on this Mac that it can see.
+    pub mounts: Vec<str> = [],
+    pub call: Call = Call { verdict: .Check, why: [] },
+}
+
+/// Whether nothing is running in it. A state this program does not know counts as running.
+pub fn Container.is_stopped(c: Container) -> bool { c.state == "exited" || c.state == "created" || c.state == "dead" }
+
+/// Space used by a folder. Deleting it frees `own` at most: `linked` files have another name
+/// elsewhere, as in a pnpm or uv store. Apple's copy-on-write clones cannot be told apart, so
+/// `own` can still overstate what is freed.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Usage { pub own: u64 = 0, pub linked: u64 = 0, pub files: u64 = 0, pub unreadable: u64 = 0 }
+
+/// A cache or virtual disk outside the repositories.
+@derive(Show, std.Json)
+pub struct Place { pub path: str, pub note: str, pub usage: Usage }

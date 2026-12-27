@@ -1,0 +1,19 @@
+namespace tidy
+
+test "sizes" {
+    assert human(0) == "0 B" && human(1023) == "1023 B" && human(2048) == "2 KB"
+    assert human(1_610_612_736) == "1.5 GB"
+}
+
+test "paths are quoted for the shell" {
+    assert quote("/a b") == "'/a b'"
+    assert quote("/it's; rm -rf ~") == "'/it'\\''s; rm -rf ~'"
+}
+
+test "only safe worktrees get a command, and it never forces" {
+    let w = Worktree { repo: "/r", path: "/w" }
+    assert removal(w) is .None
+    w.call = Call { verdict: .Safe, why: [] }
+    let cmd = removal(w) ?? ""
+    assert cmd == "/usr/bin/trash -s /w" && !cmd.contains("force")
+}

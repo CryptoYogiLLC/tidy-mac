@@ -1,0 +1,289 @@
+/// Decoders for the output of `git`, `ps`, `lsof` and `docker`. Pure functions: text in, facts out.
+namespace tidy
+
+priv fn after(line: str, prefix: str) -> Option<str> {
+    if line.starts_with(prefix) { .Some(line[prefix.len()..].clone()) } else { .None }
+}
+
+/// Where `what` first appears in `s`.
+pub fn place_of(s: str, what: str) -> Option<u64> { (try s.find(what)).ok() }
+
+pub fn num(s: str) -> Option<u64> { (try std.text.parse_u64(s.trim())).ok() }
+
+/// `git worktree list --porcelain -z`: attributes end in NUL, records in an empty attribute.
+pub fn parse_worktrees(repo: str, text: str) -> Vec<Worktree> {
+    let out: Vec<Worktree> = []
+    let cur = Worktree { repo: repo.clone() }
+    for line in text.split("\0") {
+        if line == "" {
+            if cur.path != "" {
+                cur.is_main = out.len() == 0
+                out.push(std.mem.replace(mut cur, Worktree { repo: repo.clone() }))
+            }
+            continue
+        }
+        if after(line, "worktree ") is .Some(p) { cur.path = p.clone() }
+        if after(line, "HEAD ") is .Some(h) { cur.head = h.clone() }
+        if after(line, "branch refs/heads/") is .Some(b) { cur.branch = b.clone() }
+        if line == "locked" || line.starts_with("locked ") { cur.locked = true }
+        if line == "prunable" || line.starts_with("prunable ") { cur.missing = true }
+    }
+    out
+}
+
+/// `rebuilt` holds the ignored folders a build makes again, in which someone may still have put settings.
+pub struct Status { pub changed: u64, pub secrets: Vec<str>, pub extras: Vec<str>, pub rebuilt: Vec<str> }
+
+/// Local settings files worth keeping. Examples and templates are not.
+pub fn is_secret_file(path: str) -> bool {
+    let parts = path.split("/")
+    let leaf = parts[parts.len() - 1]
+    if leaf.contains("example") || leaf.contains("sample") || leaf.contains("template") { return false }
+    leaf == ".env" || leaf.starts_with(".env.") || leaf.ends_with(".env") || leaf.ends_with(".pem") || leaf.ends_with(".key")
+}
+
+/// Whether an ignored path is output that a build, test or install recreates. Git says nothing
+/// about ignored files when it removes a worktree, so anything not listed here is reported.
+pub fn is_rebuildable(path: str) -> bool {
+    let known: Vec<str> = [
+        "node_modules", "__pycache__", ".venv", ".next", ".turbo", "dist", "test-results", "playwright-report",
+        ".pytest_cache", ".mypy_cache", ".ruff_cache", "next-env.d.ts", ".DS_Store",
+    ]
+    for part in path.split("/") { if known.contains(part) { return true } }
+    path.ends_with(".tsbuildinfo") || path.ends_with(".pyc")
+}
+
+/// Folders only a tool writes to, where the settings files belong to packages or are copies.
+priv fn is_install(path: str) -> bool {
+    for part in path.split("/") { match part { "node_modules" | "__pycache__" | ".next" | ".turbo" => return true, _ => {} } }
+    false
+}
+
+/// `git ls-files -v -s -z`: how many files Git was told to stop checking for changes, and how
+/// many entries are submodules.
+pub fn parse_index(text: str) -> (u64, u64) {
+    let hidden: u64 = 0
+    let modules: u64 = 0
+    for line in text.split("\0") {
+        if line == "" { continue }
+        let b: [u8] = line
+        if b[0] == 'S' || (b[0] >= 'a' && b[0] <= 'z') { hidden += 1 }
+        if line.contains(" 160000 ") && line.len() > 8 && line[2..8] == "160000" { modules += 1 }
+    }
+    (hidden, modules)
+}
+
+/// `git config --list --name-only -z --show-scope`: the first of the repository's own settings
+/// that would make Git run a program or look at other files, or empty. The same settings in
+/// someone's personal Git configuration are their own choice.
+pub fn risky_setting(text: str) -> str {
+    let f = text.split("\0")
+    let i: u64 = 0
+    while i + 1 < f.len() {
+        let own = f[i] == "local" || f[i] == "worktree"
+        let k = f[i + 1]
+        let runs = (k.starts_with("filter.") && (k.ends_with(".clean") || k.ends_with(".smudge") || k.ends_with(".process"))) || (k.starts_with("merge.") && k.ends_with(".driver"))
+        if own && (runs || k == "core.worktree") { return k.clone() }
+        i += 2
+    }
+    ""
+}
+
+/// `git status --porcelain -z --ignored=matching`. A rename is followed by its old path as an
+/// extra field, which must not be counted.
+pub fn parse_status(text: str) -> Status {
+    let st = Status { changed: 0, secrets: [], extras: [], rebuilt: [] }
+    let skip = false
+    for f in text.split("\0") {
+        if skip { skip = false; continue }
+        if f.len() < 4 { continue }
+        let b: [u8] = f
+        if b[0] == '!' {
+            let path = f[3..].clone()
+            if is_secret_file(path) && !is_install(path) { st.secrets.push(move path) }
+            else if !is_rebuildable(path) { st.extras.push(move path) }
+            else if path.ends_with("/") && !is_install(path) { st.rebuilt.push(move path) }
+        } else {
+            st.changed += 1
+            if b[0] == 'R' || b[0] == 'C' || b[1] == 'R' || b[1] == 'C' { skip = true }
+        }
+    }
+    st
+}
+
+/// `git for-each-ref` with NUL between name, commit, committer time and worktree path.
+pub fn parse_branches(repo: str, default: str, now: u64, text: str) -> Vec<Branch> {
+    let out: Vec<Branch> = []
+    for line in text.lines() {
+        let f = line.split("\0")
+        if f.len() < 4 { continue }
+        out.push(Branch {
+            repo: repo.clone(), name: f[0].clone(), head: f[1].clone(),
+            is_default: f[0] == default, checked_out: f[3] != "",
+            idle_days: days_since(num(f[2]), now),
+        })
+    }
+    out
+}
+
+pub fn days_since(then: Option<u64>, now: u64) -> Option<u64> {
+    if then is .Some(t) { .Some(if t >= now { 0 } else { (now - t) / 86_400 }) } else { .None }
+}
+
+/// `[[dd-]hh:]mm:ss`, as `ps` prints elapsed time.
+pub fn parse_elapsed(s: str) -> u64 {
+    let days: u64 = 0
+    let rest = s.trim().clone()
+    if (try rest.find("-")).ok() is .Some(i) {
+        days = num(rest[..i]) ?? 0
+        rest = rest[i + 1..].clone()
+    }
+    let secs: u64 = 0
+    for part in rest.split(":") { secs = secs * 60 + (num(part) ?? 0) }
+    days * 86_400 + secs
+}
+
+/// `ps -axo pid=,ppid=,etime=,rss=,comm=`. The program path may contain spaces.
+pub fn parse_ps(text: str) -> Vec<Proc> {
+    let out: Vec<Proc> = []
+    for line in text.lines() {
+        let f = std.text.split_whitespace(line)
+        if f.len() < 5 { continue }
+        let .Some(pid) = num(f[0]) else { continue }
+        // Some programs rewrite their name to include arguments, and an argument can be a secret.
+        let words = f.slice(4, f.len())
+        let end = words.len()
+        for i in 1..words.len() { if words[i].starts_with("-") || words[i].contains("=") { end = i; break } }
+        let path = std.text.join(words.slice(0, end), " ")
+        let parts = path.split("/")
+        out.push(Proc {
+            pid, parent: num(f[1]) ?? 0, age_secs: parse_elapsed(f[2]),
+            memory: (num(f[3]) ?? 0) * 1024, name: parts[parts.len() - 1].clone(),
+        })
+    }
+    out
+}
+
+priv fn hex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') } else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) } else { .None }
+}
+
+/// `lsof` prints bytes it finds unprintable, such as those that join two emoji, as `\\xNN`.
+priv fn unescaped(s: str) -> str {
+    if !s.contains("\\x") { return s.clone() }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if i + 3 < s.len() && s.byte(i) == '\\' && s.byte(i + 1) == 'x' && hex(s.byte(i + 2)) is .Some(a) && hex(s.byte(i + 3)) is .Some(b) {
+            out.push(a * 16 + b)
+            i += 4
+        } else { out.push(s.byte(i)); i += 1 }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// `lsof -d cwd -Fpn`: a `p<pid>` line, then `n<folder>`.
+pub fn parse_cwds(text: str) -> Map<u64, str> {
+    let out: Map<u64, str> = Map.new()
+    let pid: Option<u64> = .None
+    for line in text.lines() {
+        if after(line, "p") is .Some(p) { pid = num(p) }
+        if after(line, "n") is .Some(dir) { if pid is .Some(id) { out.insert(id, unescaped(dir)) } }
+    }
+    out
+}
+
+/// `docker ps -a` with tab-separated fields. Labels are limited to the two Compose ones.
+pub fn parse_containers(context: str, text: str) -> Vec<Container> {
+    let out: Vec<Container> = []
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 7 { continue }
+        out.push(Container {
+            context: context.clone(), name: f[0].clone(), image: f[1].clone(), state: f[2].clone(),
+            project: f[3].clone(), dir: f[4].clone(), id: f[5].clone(),
+            mounts: [m.clone() for m in f[6].split(",") if m.starts_with("/")],
+        })
+    }
+    out
+}
+
+/// Docker's sizes, such as `42.28GB`. They count in thousands, not 1024s.
+pub fn parse_docker_size(s: str) -> u64 {
+    let word = std.text.split_whitespace(s)
+    if word.len() == 0 { return 0 }
+    for unit in [("TB", 1_000_000_000_000u64), ("GB", 1_000_000_000), ("MB", 1_000_000), ("kB", 1_000), ("B", 1)] {
+        if !word[0].ends_with(unit.0) { continue }
+        let number = word[0][0..word[0].len() - unit.0.len()].clone()
+        let digits = number.split(".")
+        let whole = (num(digits[0]) ?? 0) * unit.1
+        // Two decimals is all Docker prints.
+        let part = if digits.len() > 1 && digits[1].len() == 2 { (num(digits[1]) ?? 0) * unit.1 / 100 } else if digits.len() > 1 && digits[1].len() == 1 { (num(digits[1]) ?? 0) * unit.1 / 10 } else { 0 }
+        return whole + part
+    }
+    0
+}
+
+/// `docker system df` as `type, total, active, size, reclaimable`: what no container uses.
+pub fn parse_docker_df(context: str, text: str) -> Vec<Place> {
+    let out: Vec<Place> = []
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 5 { continue }
+        let bytes = parse_docker_size(f[4])
+        if bytes == 0 { continue }
+        let unused = (num(f[1]) ?? 0) - std.num.min(num(f[1]) ?? 0, num(f[2]) ?? 0)
+        let note = match f[0] {
+            "Local Volumes" => "$unused volumes no container uses; some may hold databases",
+            "Images" => "$unused images no container uses; they download or build again",
+            "Build Cache" => "build steps Docker keeps to go faster",
+            _ => "stopped containers' own files",
+        }
+        out.push(Place { path: "Docker $context: ${f[0].lower()}", note, usage: Usage { own: bytes } })
+    }
+    out
+}
+
+/// Whether `path` is `dir` or below it. macOS disks usually ignore case, so this does too.
+pub fn is_within(path: str, dir: str) -> bool {
+    if dir == "" || path.len() < dir.len() { return false }
+    for i in 0..dir.len() { if folded(path.byte(i)) != folded(dir.byte(i)) { return false } }
+    path.len() == dir.len() || path.byte(dir.len()) == '/'
+}
+
+priv fn folded(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// Names `lsof` prints differently from how they are stored, so a process there could be missed.
+pub fn is_odd(path: str) -> bool {
+    for i in 0..path.len() { let b = path.byte(i); if b < 32 || b == 127 || b == '\\' { return true } }
+    false
+}
+
+/// The index of the deepest worktree holding `path`, so a nested worktree wins over its parent.
+pub fn owner_of(path: str, trees: [Worktree]) -> Option<u64> {
+    let best: Option<u64> = .None
+    let depth: u64 = 0
+    for i in 0..trees.len() {
+        if is_within(path, trees[i].path) && trees[i].path.len() > depth {
+            best = .Some(i)
+            depth = trees[i].path.len()
+        }
+    }
+    best
+}
+
+/// The folder a worktree's `.git` file points to.
+pub fn parse_git_link(text: str) -> Option<str> {
+    if after(text.trim(), "gitdir: ") is .Some(dir) { .Some(dir.trim().clone()) } else { .None }
+}
+
+/// When Git last moved `HEAD`, from the last line of its log: `old new Name <mail> SECONDS ZONE\tmessage`.
+/// The log file's own date is no use: Git's housekeeping rewrites every log at once.
+pub fn parse_last_move(log: str) -> Option<u64> {
+    let lines = log.trim().lines()
+    if lines.len() == 0 { return .None }
+    let head = lines[lines.len() - 1].split("\t")
+    let words = std.text.split_whitespace(head[0])
+    if words.len() < 4 { return .None }
+    num(words[words.len() - 2])
+}

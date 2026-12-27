@@ -1,0 +1,88 @@
+namespace tidy
+
+priv fn sample() -> Win {
+    let s = Screen { home: "/h", root: "/h/p" }
+    let old = Worktree { repo: "/h/p/r", path: "/h/p/old", branch: "old", merged: .Ancestor, changed: .Some(0), unpushed: .Some(0), idle_days: .Some(40) }
+    old.call = judge_worktree(old)
+    let busy = Worktree { repo: "/h/p/r", path: "/h/p/busy", branch: "busy", merged: .No, changed: .Some(3), unpushed: .Some(1), idle_days: .Some(0) }
+    busy.call = judge_worktree(busy)
+    let _ = s.update(Msg.Go { page: .Worktrees })
+    s.wanted = []
+    let _ = s.update(Msg.Live { processes: [], containers: [], known: true, problems: [] })
+    let _ = s.update(Msg.Tree { tree: old })
+    let _ = s.update(Msg.Tree { tree: busy })
+    let _ = s.update(Msg.Finished { page: .Worktrees })
+    s.rebuild()
+    Win { s }
+}
+
+priv fn bare(mut w: Win, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if m is .Wheel { dy, view } { w.top = clamp_top(w.top + dy, w.s.lines.len(), view) } else { let _ = w.s.update(move m) }
+    move c
+}
+
+test "nothing is removed from the window before the review is confirmed" {
+    let w = sample()
+    let inbox = std.sync.Channel.unbounded<Msg>()
+    defer std.sync.Channel.release(inbox)
+    let jobs = std.sync.Channel.unbounded<Job>()
+    defer std.sync.Channel.release(jobs)
+    let cleaning = std.sync.Channel.unbounded<bool>()
+    defer std.sync.Channel.release(cleaning)
+    let cmds = ui.Cmds.new<Msg>()
+    w.turn(Msg.MarkSafe, mut cmds, inbox, jobs, cleaning)
+    assert w.s.ticked.len() == 1
+    w.turn(Msg.Review, mut cmds, inbox, jobs, cleaning)
+    assert w.s.cleanup is .Reviewing && jobs.len() == 0 && cmds.is_empty()
+    w.turn(Msg.Go { page: .Home }, mut cmds, inbox, jobs, cleaning)
+    assert w.s.cleanup is .Off && w.s.page is .Home
+    w.s.page = .Worktrees
+    w.s.rebuild()
+    w.turn(Msg.MarkSafe, mut cmds, inbox, jobs, cleaning)
+    w.turn(Msg.Review, mut cmds, inbox, jobs, cleaning)
+    w.turn(Msg.Confirm, mut cmds, inbox, jobs, cleaning)
+    w.turn(Msg.Go { page: .Home }, mut cmds, inbox, jobs, cleaning)
+    assert w.s.cleanup is .Working && w.s.page is .Worktrees
+    assert jobs.len() == 1 && cleaning.len() == 1 && w.pending == 1 && !cmds.is_empty()
+    let key = w.s.chores[0].key.clone()
+    let _ = inbox.send(Msg.Cleaned { key, failed: "" })
+    w.turn(Msg.Tick, mut cmds, inbox, jobs, cleaning)
+    assert w.pending == 1 && jobs.len() == 2 && cleaning.len() == 0 && w.s.cleanup is .Over
+}
+
+test "every page draws and a click opens one" {
+    let w = sample()
+    let scene = ui.Scene.open<Msg>(4096, 1180.0, 760.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(w, mut sh, ui.OutlineText {}, draw_window)
+    for p in PAGES { w.s.page = p; w.s.rebuild(); let _ = scene.step_with(w, mut sh, ui.OutlineText {}, draw_window) }
+    scene.input_with(mut w, .Activate { id: ui.key("root").child("side").index(0) }, draw_window, bare)
+    assert w.s.page is .Home
+}
+
+test "the list follows the selection and stops at its ends" {
+    assert clamp_top(-5.0, 100, 400.0) == 0.0 && clamp_top(9999.0, 100, 400.0) == 2700.0 && clamp_top(50.0, 3, 400.0) == 0.0
+    let w = sample()
+    let inbox = std.sync.Channel.unbounded<Msg>()
+    defer std.sync.Channel.release(inbox)
+    let jobs = std.sync.Channel.unbounded<Job>()
+    defer std.sync.Channel.release(jobs)
+    let cleaning = std.sync.Channel.unbounded<bool>()
+    defer std.sync.Channel.release(cleaning)
+    let cmds = ui.Cmds.new<Msg>()
+    w.turn(Msg.Step { down: true, view: 31.0 }, mut cmds, inbox, jobs, cleaning)
+    assert w.s.table.selected == 1 && w.top == 31.0
+    w.turn(Msg.Step { down: false, view: 31.0 }, mut cmds, inbox, jobs, cleaning)
+    assert w.s.table.selected == 0 && w.top == 0.0
+}
+
+test "the wheel scrolls the list under the pointer" {
+    let w = sample()
+    for i in 0..60u64 { let _ = w.s.update(Msg.Tree { tree: Worktree { path: "/h/p/n$i", repo: "/h/p/r", branch: "n$i" } }) }
+    w.s.rebuild()
+    let scene = ui.Scene.open<Msg>(8192, 1180.0, 760.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(w, mut sh, ui.OutlineText {}, draw_window)
+    scene.input_with(mut w, .Wheel { x: 600.0, y: 300.0, dy: 100.0 }, draw_window, bare)
+    assert w.top == 100.0
+}

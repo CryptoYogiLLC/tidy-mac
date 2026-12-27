@@ -1,0 +1,213 @@
+/// Background work. The screen asks for a `Job` when something is clicked; each finding comes
+/// back as a `Msg`, so results show as they are found and the screen never waits.
+namespace tidy
+
+@derive(Copy, Eq)
+pub enum Page { Home, Folders, Worktrees, Branches, Containers, Processes, Space, Search }
+
+/// A worktree to measure, and the nested worktrees to leave out.
+pub struct ToMeasure { pub path: str, pub skip: Vec<str> }
+
+pub enum Job { Load { page: Page }, Sizes { trees: Vec<ToMeasure> }, Search { serial: u64, query: str }, Clean { key: str, target: Target, bytes: u64 }, Copy { text: str, count: u64 }, Figures, Scan { root: str }, StopScan, PickFolder }
+
+pub enum Msg {
+    // From clicks
+    Go { page: Page },
+    Refresh,
+    Measure,
+    Show { only: Option<Verdict> },
+    Pick { row: u64 },
+    Toggle { row: u64 },
+    MarkSafe,
+    Review,
+    Confirm,
+    Cancel,
+    Brief,
+    /// Looks for everything that could be freed.
+    Survey,
+    Scan { root: str },
+    StopScan,
+    PickFolder,
+    AskPath,
+    /// Back to choosing where to scan.
+    Elsewhere,
+    Open { row: u64 },
+    Up,
+    Look { lens: Lens },
+    // Only the window sends these. The terminal reads keys directly.
+    Tick,
+    Typed { text: str },
+    Submit,
+    /// `view` is about how tall the list is, in points.
+    Step { down: bool, view: f32 },
+    Wheel { dy: f32, view: f32 },
+    Leave,
+    // From workers
+    Live { processes: Vec<Proc>, containers: Vec<Container>, known: bool, problems: Vec<str> },
+    Total { page: Page, count: u64 },
+    Tree { tree: Worktree },
+    Twig { branch: Branch },
+    Problem { text: str },
+    Size { path: str, usage: Option<Usage> },
+    Spot { place: Option<Place> },
+    Hits { serial: u64, found: Found },
+    Finished { page: Page },
+    Figures { mac: Mac },
+    Walked { sum: Sum, total: u64 },
+    Scanned { scan: Scan },
+    Judged { looks: Vec<(Look, Call)> },
+    ScanDone,
+    StopSent,
+    /// Empty when the chooser was cancelled.
+    Picked { path: str },
+    SizesDone,
+    /// `failed` says why the item was left alone, or is empty when it is gone.
+    Cleaned { key: str, failed: str },
+    Copied { count: u64, failed: str },
+}
+
+/// Wakes the screen after a message. A terminal has to be told; the window looks by itself.
+pub shareable service Bell { fn ring(); }
+pub layer Bell.Terminal(waker: terminal.Waker): Bell needs { terminal.TermWakeSys } { fn ring() { let _ = waker.wake() } }
+pub layer Bell.Silent: Bell { fn ring() {} }
+
+pub fn say(inbox: std.sync.Channel<Msg>, move m: Msg) needs { Bell } {
+    // Fails only when the screen has closed, and then nobody is listening.
+    let _ = inbox.send(move m)
+    Bell.ring()
+}
+
+priv fn load(page: Page, home: str, root: str, inbox: std.sync.Channel<Msg>) needs { Probe, std.tasks.Tasks, Bell } {
+    match page {
+        .Home | .Search | .Folders => {},
+        .Containers | .Processes => live(inbox),
+        .Space => {
+            let want = place_list(home)
+            say(inbox, Msg.Total { page, count: want.len() })
+            std.tasks.par_map_dynamic(want, 1) { w =>
+                let path = std.path.join(home, w.0)
+                let usage = Probe.measure(path, [])
+                say(inbox, Msg.Spot { place: if usage is .Some(u) { .Some(Place { path, note: w.1.clone(), usage: u }) } else { .None } })
+                true
+            }
+            for p in move docker_places() { say(inbox, Msg.Spot { place: .Some(p) }) }
+        },
+        .Worktrees => {
+            // First, so that nothing in use is ever shown as safe, even for a moment.
+            live(inbox)
+            let now = Probe.now()
+            let repos = find_repos(root)
+            let work: Vec<(u64, Worktree)> = []
+            for i in 0..repos.len() {
+                let listed = try list_worktrees(repos[i])
+                if repos[i].problem == "" && listed is .Ok(found) { for w in found { work.push((i, w.clone())) } }
+                else { say(inbox, Msg.Problem { text: "${repos[i].path}: could not list worktrees" }) }
+            }
+            say(inbox, Msg.Total { page, count: work.len() })
+            std.tasks.par_map_dynamic(work, 1) { w =>
+                say(inbox, Msg.Tree { tree: inspect_worktree(repos[w.0], w.1, now) })
+                true
+            }
+        },
+        .Branches => {
+            let now = Probe.now()
+            let repos = find_repos(root)
+            let work: Vec<(u64, Branch)> = []
+            for i in 0..repos.len() {
+                let listed = try list_branches(repos[i], now)
+                if repos[i].problem == "" && listed is .Ok(found) { for b in found { work.push((i, b.clone())) } }
+                else { say(inbox, Msg.Problem { text: "${repos[i].path}: could not list branches" }) }
+            }
+            say(inbox, Msg.Total { page, count: work.len() })
+            std.tasks.par_map_dynamic(work, 1) { w =>
+                say(inbox, Msg.Twig { branch: inspect_branch(repos[w.0], w.1) })
+                true
+            }
+        },
+    }
+    say(inbox, Msg.Finished { page })
+}
+
+priv fn live(inbox: std.sync.Channel<Msg>) needs { Probe, Bell } {
+    let problems: Vec<str> = []
+    let processes = find_processes(mut problems)
+    let listed = problems.len() == 0
+    let containers: Vec<Container> = []
+    let known = find_containers(mut containers, mut problems) && listed
+    say(inbox, Msg.Live { processes, containers, known, problems })
+}
+
+/// Runs jobs until the screen closes. Several of these run side by side.
+pub fn work(jobs: std.sync.Channel<Job>, inbox: std.sync.Channel<Msg>, home: str, root: str, stop: std.sync.Channel<bool>) needs { Probe, Remover, Desk, std.tasks.Tasks, Bell } {
+    loop {
+        let next = try jobs.recv()
+        let .Ok(job) = next else { return }
+        match move job {
+            .Load { page } => load(page, home, root, inbox),
+            .Sizes { trees } => {
+                std.tasks.par_map_dynamic(trees, 1) { t =>
+                    say(inbox, Msg.Size { path: t.path.clone(), usage: Probe.measure(t.path, t.skip) })
+                    true
+                }
+                say(inbox, Msg.SizesDone)
+            },
+            .Clean { key, target, bytes } => {
+                let failed = ""
+                try { clean_up(target, bytes)? } catch {
+                    Refused.NotAllowed(c) => failed = "refused: $c",
+                    Refused.Failed(m) => failed = m.clone(),
+                }
+                say(inbox, Msg.Cleaned { key, failed })
+            },
+            .Copy { text, count } => {
+                let failed = ""
+                try { Desk.copy(text)? } catch {
+                    Refused.NotAllowed(c) => failed = c.clone(),
+                    Refused.Failed(m) => failed = m.clone(),
+                }
+                say(inbox, Msg.Copied { count, failed })
+            },
+            .Figures => say(inbox, Msg.Figures { mac: read_mac(home) }),
+            .Scan { root: place } => scan_place(place, inbox, stop),
+            .StopScan => { let _ = stop.send(true); say(inbox, Msg.StopSent) },
+            .PickFolder => {
+                let r = try Probe.ask("osascript", ["-e", PICK_FOLDER.clone()])
+                say(inbox, Msg.Picked { path: if r is .Ok(s) { clean_path(s, home) } else { "" } })
+            },
+            .Search { serial, query } => say(inbox, Msg.Hits { serial, found: search(home, root, query) }),
+        }
+    }
+}
+
+/// A folder as typed or picked, without a trailing slash. Empty when it is not a full path.
+pub fn clean_path(typed: str, home: str) -> str {
+    let p = typed.trim().clone()
+    if p == "~" || p.starts_with("~/") { p = "$home${p[1..]}" }
+    if !p.starts_with("/") { return "" }
+    while p.len() > 1 && p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+    // macOS keeps these three behind links.
+    for link in ["/tmp", "/var", "/etc"] { if is_within(p, link) { return "/private$p" } }
+    p
+}
+
+/// Folders a scan leaves out. The start of the disk shows macOS's own second view of your files,
+/// which would count them twice, and other disks.
+pub fn left_out(root: str) -> Vec<str> { if root == "/" { ["/System/Volumes", "/Volumes", "/dev"] } else { [] } }
+
+/// Scans, compares with last time, then asks Git about the checkouts it found.
+pub fn scan_place(root: str, inbox: std.sync.Channel<Msg>, stop: std.sync.Channel<bool>) needs { Probe, Desk, std.tasks.Tasks, Bell } {
+    while stop.try_recv() is .Ok(_) {}
+    // Rules go by where a folder really is, not by the link or spelling used to reach it.
+    let place = Probe.real(root) ?? root.clone()
+    let scan = survey(place, left_out(place), inbox, stop)
+    compare(mut scan, Desk.recall(place))
+    judge_all(mut scan, Probe.home())
+    // A scan cut short would make everything look as if it had grown next time.
+    if !scan.stopped && scan.items.len() > 0 {
+        if (try Desk.keep(place, record(scan))) is .Err(_) { say(inbox, Msg.Problem { text: "the last scan of this place could not be saved" }) }
+    }
+    let found = if scan.stopped { [] } else { checkouts(scan) }
+    say(inbox, Msg.Scanned { scan })
+    if found.len() > 0 { say(inbox, Msg.Judged { looks: look_at_checkouts(found) }) }
+    say(inbox, Msg.ScanDone)
+}

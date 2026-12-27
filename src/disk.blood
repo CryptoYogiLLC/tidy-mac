@@ -1,0 +1,133 @@
+/// Disk usage, from macOS's bulk directory listing: one system call returns the size of every
+/// file in a folder, so no file is looked up on its own.
+namespace tidy
+
+const CHUNK: u64 = 262_144
+// In `walk.BulkRec`, `dsize` is space on disk and `asize` the apparent size.
+const VREG: u32 = 1
+const VDIR: u32 = 2
+
+/// Lists one folder into `u`, adding its subfolders to `todo`.
+priv fn measure_dir(path: str, skip: Vec<str>, mut buf: std.bytes.Bytes, mut todo: Vec<str>, mut u: Usage) needs { std.os.Libc, walk.DarwinBulkSys } fails { std.os.Errno } {
+    let dir = std.os.DirFd.open_dir(path)?
+    defer std.os.DirFd.close_quiet(move dir)
+    loop {
+        let n = walk.bulk_read_dir_chunk(dir, .Identity, mut buf, CHUNK)?
+        if n <= 0 { break }
+        let at: u64 = 0
+        for _ in 0..n {
+            let raw: [u8] = buf.view_of()
+            match walk.bulk_decode_rec(raw, at, 0) {
+                .DotSkip(end) => at = end,
+                .Malformed(end) => { u.unreadable += 1; at = end },
+                .Truncated => { u.unreadable += 1; break },
+                .Entry { rec_end, noff, raw_len, entry_err, objtype, nlink, dsize, .. } => {
+                    at = rec_end
+                    if entry_err != 0 { u.unreadable += 1; continue }
+                    if objtype == VDIR {
+                        let name = std.text.from_utf8_lossy(raw[noff..noff + raw_len])
+                        let sub = std.path.join(path, name)
+                        if !skip.contains(sub) { todo.push(move sub) }
+                    } else {
+                        u.files += 1
+                        if objtype == VREG && nlink > 1 { u.linked += dsize } else { u.own += dsize }
+                    }
+                },
+            }
+        }
+    }
+}
+
+pub fn measure_tree(root: str, skip: Vec<str>) -> Option<Usage> needs { std.os.Libc, walk.DarwinBulkSys } {
+    let u = Usage {}
+    let buf = std.bytes.Bytes.new()
+    let todo: Vec<str> = [root.clone()]
+    while (try todo.pop()).ok() is .Some(dir) {
+        if (try measure_dir(dir, skip, mut buf, mut todo, mut u)) is .Err(_) {
+            if dir == root { return .None }
+            u.unreadable += 1
+        }
+    }
+    .Some(u)
+}
+
+// A smaller buffer than `CHUNK`: a survey opens every folder, and most are small.
+const SMALL_CHUNK: u64 = 65_536
+const MOUNT_POINT: u32 = 1
+
+/// Lists one folder for a survey: sizes by age, subfolders, and files big enough to show alone.
+/// Other disks mounted inside are left out. A file with several names counts a share for each.
+pub fn list_folder(path: str, skip: Vec<str>, now: u64, mut buf: std.bytes.Bytes) -> Listing needs { std.os.Libc, walk.DarwinBulkSys } fails { std.os.Errno } {
+    let out = Listing {}
+    // A repository without a working copy has these three names in the folder itself.
+    let bare: u64 = 0
+    let dir = std.os.DirFd.open_dir(path)?
+    defer std.os.DirFd.close_quiet(move dir)
+    loop {
+        let n = walk.bulk_read_dir_chunk(dir, .Metadata, mut buf, SMALL_CHUNK)?
+        if n <= 0 { break }
+        let at: u64 = 0
+        for _ in 0..n {
+            let raw: [u8] = buf.view_of()
+            match walk.bulk_decode_rec(raw, at, 0) {
+                .DotSkip(end) => at = end,
+                .Malformed(end) => { out.sum.denied += 1; at = end },
+                .Truncated => { out.sum.denied += 1; break },
+                .Entry { rec_end, noff, raw_len, entry_err, objtype, nlink, mtime_sec, mnt_status, dsize, .. } => {
+                    at = rec_end
+                    if entry_err != 0 { out.sum.denied += 1; continue }
+                    let name = std.text.from_utf8_lossy(raw[noff..noff + raw_len])
+                    if name == ".git" { out.git = true }
+                    if name == "HEAD" || name == "objects" || name == "refs" { bare += 1 }
+                    if objtype == VDIR {
+                        let sub = std.path.join(path, name)
+                        if (mnt_status & MOUNT_POINT) == 0 && !skip.contains(sub) { out.subs.push(move sub) }
+                        continue
+                    }
+                    let bytes = if nlink > 1 { dsize / nlink.to_u64() } else { dsize }
+                    out.sum.files += 1
+                    out.sum.bytes += bytes
+                    let changed = if mtime_sec > 0 { mtime_sec.to_u64() } else { 0 }
+                    let fresh: [u64; 3] = [0; 3]
+                    for i in 0..3 { if changed + SPANS[i] * 86_400 > now { fresh[i] = bytes; out.sum.fresh[i] += bytes } }
+                    if bytes >= KEEP_BYTES {
+                        let full = std.path.join(path, name)
+                        out.big.push(Item { path: full, dir: path.clone(), folder: false, kind: kind_of(full, false), bytes, files: 1, fresh })
+                    }
+                },
+            }
+        }
+    }
+    if bare == 3 && base_name(path) != ".git" && !path.contains("/.git/") { out.git = true }
+    out
+}
+
+/// When `path` was created, or 0.
+pub fn birth(path: str) -> u64 needs { std.os.Libc } {
+    let .Ok(st) = try std.os.lstat(path) else { return 0 }
+    if std.sys.stat_birth(st) is .Some(t) && t.sec > 0 { t.sec.to_u64() } else { 0 }
+}
+
+priv fn dig_into(path: str, skip: Vec<str>, now: u64, mut buf: std.bytes.Bytes, mut out: Dig) -> Sum needs { std.os.Libc, walk.DarwinBulkSys } fails { std.os.Errno } {
+    let here = list_folder(path, skip, now, mut buf)?
+    let sum = here.sum
+    out.items.append_move(move here.big)
+    for sub in here.subs {
+        if (try dig_into(sub, skip, now, mut buf, mut out)) is .Ok(x) { sum.add(x) } else { out.denied.push(sub.clone()) }
+    }
+    // A repository is kept however small it is, because it may hold work found nowhere else.
+    if sum.bytes >= KEEP_BYTES || here.git {
+        let it = finish(path, mut sum, here.git, birth(path), now)
+        out.items.push(move it)
+    }
+    sum
+}
+
+/// Everything below `path`, or `None` when it cannot be opened.
+pub fn dig_tree(path: str, skip: Vec<str>, now: u64) -> Option<Dig> needs { std.os.Libc, walk.DarwinBulkSys } {
+    let out = Dig { sum: Sum {}, items: [], denied: [] }
+    let buf = std.bytes.Bytes.new()
+    let .Ok(sum) = try dig_into(path, skip, now, mut buf, mut out) else { return .None }
+    out.sum = sum
+    .Some(out)
+}

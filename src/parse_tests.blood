@@ -1,0 +1,104 @@
+namespace tidy
+
+test "worktree list: main, branch, detached, locked and missing" {
+    let t = "worktree /r\0HEAD aa\0branch refs/heads/main\0\0worktree /r/a b\0HEAD bb\0branch refs/heads/feat/x\0locked why\0\0worktree /gone\0HEAD cc\0detached\0prunable gitdir file points to non-existent location\0\0"
+    let w = parse_worktrees("/r", t)
+    assert w.len() == 3
+    assert w[0].is_main && !w[1].is_main && !w[2].is_main
+    assert w[1].path == "/r/a b" && w[1].branch == "feat/x" && w[1].locked
+    assert w[2].branch == "" && w[2].missing && !w[2].locked
+}
+
+test "status counts changes, skips a rename's old name, and finds ignored settings" {
+    let s = parse_status(" M a.txt\0R  new\0old\0?? n.md\0!! node_modules/\0!! bot/.env\0!! .env.example\0")
+    assert s.changed == 3
+    assert s.secrets.len() == 1 && s.secrets[0] == "bot/.env"
+}
+
+test "a clean status is zero" { assert parse_status("").changed == 0 }
+
+test "elapsed time" {
+    assert parse_elapsed("00:05") == 5
+    assert parse_elapsed("01:02:03") == 3723
+    assert parse_elapsed("2-01:00:00") == 176_400
+}
+
+test "ps keeps spaces in names and drops the folder" {
+    let p = parse_ps("  12     1 01:00  2048 /Applications/My App.app/Contents/MacOS/My App\nbad\n")
+    assert p.len() == 1 && p[0].pid == 12 && p[0].name == "My App" && p[0].memory == 2_097_152
+}
+
+test "arguments in a process name are dropped" {
+    let p = parse_ps("12 1 01:00 8 some-mcp --api-key abc123\n13 1 01:00 8 -zsh\n")
+    assert p[0].name == "some-mcp" && p[1].name == "-zsh"
+}
+
+test "folders are matched on whole names, deepest first" {
+    assert is_within("/a/b", "/a/b") && is_within("/a/b/c", "/a/b")
+    assert !is_within("/a/bc", "/a/b") && !is_within("/a", "/a/b") && !is_within("/a", "")
+    let trees: Vec<Worktree> = [Worktree { path: "/r" }, Worktree { path: "/r/.local/x" }]
+    assert owner_of("/r/.local/x/src", trees) is .Some(1)
+    assert owner_of("/r/src", trees) is .Some(0)
+    assert owner_of("/elsewhere", trees) is .None
+}
+
+test "lsof pairs each process with its folder" {
+    let m = parse_cwds("p10\nfcwd\nn/r\np11\nfcwd\nn/s t\n")
+    assert m.len() == 2 && (m.get_cloned(11) ?? "") == "/s t"
+}
+
+test "a repository path never owns its longer-named sibling" (seed: u64, mut t: std.Tape) {
+    let n = t.pick(20)
+    assert !is_within("/r/tree${n}0", "/r/tree$n")
+}
+
+test "days since, including a clock that runs backwards" {
+    assert days_since(.Some(0), 86_400 * 5) is .Some(5)
+    assert days_since(.Some(100), 50) is .Some(0)
+    assert days_since(.None, 50) is .None
+}
+
+test "last activity comes from the final log entry, not the file's date" {
+    let log = "0 a A B <a@b.c> 1700000000 -0500\tcommit: one\na b A B <a@b.c> 1700086400 +0530\tcheckout: 1800000000 +0000\n"
+    assert parse_last_move(log) is .Some(1_700_086_400)
+    assert parse_last_move("") is .None
+    assert parse_last_move("garbage") is .None
+}
+
+test "a worktree's .git file names its folder" {
+    assert (parse_git_link("gitdir: /r/.git/worktrees/a b\n") ?? "") == "/r/.git/worktrees/a b"
+    assert parse_git_link("nothing") is .None
+}
+
+test "only known build output is disposable" {
+    let s = parse_status("!! web/node_modules/\0!! .local/\0!! notes/plan.md\0!! a.tsbuildinfo\0!! .pytest_cache/README.md\0")
+    assert s.extras.len() == 2 && s.extras[0] == ".local/" && s.extras[1] == "notes/plan.md"
+    // A secret inside a rebuildable folder belongs to a package, not to you.
+    assert parse_status("!! node_modules/x/test.pem\0").secrets.len() == 0
+}
+
+test "edits hidden from Git and submodules are noticed" {
+    assert parse_index("H 100644 aa 0\ta\0S 100644 bb 0\tb\0h 100644 cc 0\tc\0H 160000 dd 0\tsub\0") == (2, 1)
+    assert parse_index("") == (0, 0)
+}
+
+test "a repository that names programs for Git to run is recognised" {
+    assert risky_setting("global\0filter.lfs.clean\0local\0core.bare\0") == ""
+    assert risky_setting("local\0core.bare\0local\0filter.x.clean\0") == "filter.x.clean"
+    assert risky_setting("worktree\0merge.y.driver\0") == "merge.y.driver"
+    assert risky_setting("local\0core.worktree\0") == "core.worktree"
+}
+
+test "settings files inside build output are looked for" {
+    let st = parse_status("!! dist/\0!! node_modules/\0!! .env\0!! notes/\0")
+    assert st.rebuilt == ["dist/"] && st.secrets == [".env"] && st.extras == ["notes/"]
+}
+
+test "folders match whatever the case, but not by prefix alone" {
+    assert is_within("/A/b/c", "/a/B") && is_within("/a", "/a") && !is_within("/a/bc", "/a/b") && !is_within("/a", "/a/b")
+}
+
+test "folders with joined emoji are matched to their processes" {
+    let cwds = parse_cwds("p7\nn/h/a\\xe2\\x80\\x8db\n")
+    assert cwds.get_cloned(7) == .Some("/h/a\u{200d}b")
+}

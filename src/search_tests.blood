@@ -1,0 +1,15 @@
+namespace tidy
+
+test "every word must appear, in any case" {
+    assert match_note("s", "/a/plan.md", "Shared Hosting\nlater", words_of("hosting SHARED")) is .Some(_)
+    assert match_note("s", "/a/plan.md", "Shared", words_of("shared hosting")) is .None
+    assert match_note("s", "/a/plan.md", "anything", words_of("  ")) is .None
+}
+
+test "a title match outranks repeated mentions, and the best line is shown" {
+    let t = match_note("s", "/a/backup.md", "x", words_of("backup"))
+    let b = match_note("s", "/a/other.md", "backup backup backup\nfirst backup and restore", words_of("backup restore"))
+    let .Some(titled) = t else { fail std.NotFound {} }
+    let .Some(body) = b else { fail std.NotFound {} }
+    assert titled.score > body.score && body.excerpt == "first backup and restore"
+}

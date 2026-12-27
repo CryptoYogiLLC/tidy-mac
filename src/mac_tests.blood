@@ -1,0 +1,30 @@
+namespace tidy
+
+test "disk and memory figures are read from the system tools" {
+    let df = "Filesystem 1024-blocks Used Available Capacity iused ifree %iused Mounted on\n/dev/disk3s5 1000 300 600 33% 1 2 0% /System/Volumes/Data\n"
+    assert parse_df(df) is .Some((1_024_000, 614_400)) && parse_df("") is .None
+    let vm = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 5.\nPages wired down: 10.\nAnonymous pages: 20.\nPages occupied by compressor: 3.\n"
+    assert parse_vm_stat(vm) is .Some(540_672) && parse_vm_stat("nonsense") is .None
+    assert parse_swap("total = 11264.00M  used = 10422.75M  free = 841.25M  (encrypted)") == 10422 * 1_048_576
+}
+
+test "an app's processes are added together, and arguments are never shown" {
+    let apps = parse_apps(" 100 /Applications/Web Browser.app/Contents/MacOS/Web Browser\n 200 /Applications/Web Browser.app/Contents/Helpers/H.app/x\n 50 node --token=abc\n")
+    assert apps.len() == 2 && apps[0].name == "Web Browser" && apps[0].memory == 300 * 1024 && apps[0].processes == 2 && apps[1].name == "node"
+}
+
+test "freed space is added up from the log" {
+    assert parse_freed("1\tgit branch\tundo: x\n2\tfreed\t100\n3\tfreed\t50\n") == 150
+}
+
+test "system settings can be read but not changed" {
+    assert is_read_only("sysctl", ["-n", "hw.memsize"]) && !is_read_only("sysctl", ["-n", "kern.x=1"]) && !is_read_only("sysctl", ["-w", "kern.x"])
+    assert is_read_only("osascript", ["-e", PICK_FOLDER]) && !is_read_only("osascript", ["-e", "do shell script \"rm\""])
+}
+
+test "Docker's unused space is read, and never offered for cleanup" {
+    let p = parse_docker_df("c", "Images\t247\t29\t105.9GB\t43.64GB (41%)\nLocal Volumes\t726\t66\t58.56GB\t42.28GB (72%)\nBuild Cache\t0\t0\t0B\t0B\n")
+    assert p.len() == 2 && p[0].usage.own == 43_640_000_000 && p[1].note.starts_with("660 volumes")
+    assert plan_place(p[1].path, "/h") is .Blocked { .. }
+    assert is_read_only("docker", ["--context", "c", "system", "df"]) && !is_read_only("docker", ["--context", "c", "system", "prune"])
+}

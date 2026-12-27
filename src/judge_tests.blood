@@ -1,0 +1,74 @@
+namespace tidy
+
+/// A worktree with nothing at risk. Each test spoils one fact.
+priv fn clean() -> Worktree {
+    Worktree { path: "/w", branch: "b", changed: .Some(0), unpushed: .Some(0), merged: .No, idle_days: .Some(30) }
+}
+
+test "a clean, pushed, idle worktree is safe" { assert judge_worktree(clean()).verdict is .Safe }
+
+test "nothing in use is offered for removal" {
+    let cases: Vec<Worktree> = [
+        Worktree { is_main: true, ..clean() },
+        Worktree { locked: true, ..clean() },
+        Worktree { processes: ["claude 1"], ..clean() },
+        Worktree { running: 1, ..clean() },
+        Worktree { idle_days: .Some(ACTIVE_DAYS - 1), ..clean() },
+    ]
+    for w in cases { assert judge_worktree(w).verdict is .Keep }
+}
+
+test "anything that could be lost needs a look" {
+    let cases: Vec<Worktree> = [
+        Worktree { changed: .Some(1), ..clean() },
+        Worktree { secrets: [".env"], ..clean() },
+        Worktree { extras: [".local/"], ..clean() },
+        Worktree { unpushed: .Some(2), ..clean() },
+        Worktree { stopped: 1, ..clean() },
+        Worktree { hidden: 1, ..clean() },
+        Worktree { submodules: 1, ..clean() },
+        Worktree { nested: 1, ..clean() },
+        Worktree { missing: true, ..clean() },
+    ]
+    for w in cases { assert judge_worktree(w).verdict is .Check }
+}
+
+test "an unknown fact is never safe" {
+    let cases: Vec<Worktree> = [
+        Worktree { changed: .None, ..clean() },
+        Worktree { unpushed: .None, ..clean() },
+        Worktree { idle_days: .None, ..clean() },
+    ]
+    for w in cases { assert judge_worktree(w).verdict is .Check }
+}
+
+test "squash-merged work is safe even though its commits are not on a remote" {
+    let w = Worktree { unpushed: .Some(4), merged: .Content, ..clean() }
+    assert judge_worktree(w).verdict is .Safe
+}
+
+test "a missing folder with unpushed commits still needs a look" {
+    let w = Worktree { missing: true, changed: .None, idle_days: .None, unpushed: .Some(1), ..clean() }
+    assert judge_worktree(w).verdict is .Check
+}
+
+test "only merged branches are safe" {
+    assert judge_branch(Branch { merged: .Ancestor, unpushed: .Some(0) }).verdict is .Safe
+    assert judge_branch(Branch { merged: .No, unpushed: .Some(0) }).verdict is .Check
+    assert judge_branch(Branch { merged: .Unknown, unpushed: .None }).verdict is .Check
+    assert judge_branch(Branch { merged: .Ancestor, checked_out: true }).verdict is .Keep
+    assert judge_branch(Branch { merged: .Ancestor, is_default: true }).verdict is .Keep
+}
+
+test "containers are never marked safe" {
+    for state in ["running", "exited", "restarting", "created", "paused", ""] {
+        for there in [true, false] {
+            let c = Container { state: state.clone(), dir: "/x", dir_exists: there }
+            assert !(judge_container(c).verdict is .Safe)
+        }
+    }
+}
+
+test "a running container from a deleted folder is flagged" {
+    assert judge_container(Container { state: "running", dir: "/x", dir_exists: false }).verdict is .Check
+}

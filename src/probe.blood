@@ -1,0 +1,234 @@
+/// The only door to the machine. `Probe` can look but has no operation that changes anything, and
+/// `Probe.Live` refuses every command that is not on a short read-only list.
+namespace tidy
+
+@derive(Eq, Show)
+pub enum Refused {
+    /// Not on the read-only list: a bug in this program.
+    NotAllowed(str),
+    /// The command could not run, timed out or failed.
+    Failed(str),
+}
+
+pub shareable service Probe {
+    /// Runs one read-only command and returns what it printed.
+    fn ask(program: str, args: Vec<str>) -> str fails { Refused };
+    fn exists(path: str) -> bool;
+    /// True only when macOS says there is nothing at `path`. A folder that cannot be looked at is not gone.
+    fn gone(path: str) -> bool;
+    /// `path` as the disk spells it, with every link followed. `None` when it cannot be opened.
+    fn real(path: str) -> Option<str>;
+    /// Every settings or key file below `path`.
+    fn settings(path: str) -> Vec<str>;
+    fn home() -> str;
+    fn folders(path: str) -> Vec<str>;
+    /// The text of one of Git's own small files.
+    fn text(path: str) -> Option<str>;
+    /// Every Markdown file below `path`, leaving out folders named in `skip`.
+    fn notes(path: str, skip: Vec<str>) -> Vec<str>;
+    /// Disk space used below `path`, leaving out the folders in `skip`.
+    fn measure(path: str, skip: Vec<str>) -> Option<Usage>;
+    /// One folder's direct contents, for a survey. `None` when it cannot be opened.
+    fn peek(path: str, skip: Vec<str>, now: u64) -> Option<Listing>;
+    /// Everything below one folder, for a survey.
+    fn dig(path: str, skip: Vec<str>, now: u64) -> Option<Dig>;
+    /// When `path` was created, or 0.
+    fn born(path: str) -> u64;
+    fn now() -> u64;
+    /// Whether merging `head` into `into` would leave `into` exactly as it is.
+    fn adds_nothing(repo: str, common: str, into: str, head: str) -> Option<bool>;
+}
+
+/// The environment for every program tidy starts. A repository's own settings can name programs for
+/// Git to run, so these settings, which win over the repository's, turn that off. The caller's own
+/// `GIT_` variables are dropped, because they could point Git somewhere else.
+pub fn safe_environment(vars: Vec<(str, str)>, search_path: str) -> Vec<str> {
+    let out = ["${v.0}=${v.1}" for v in vars if v.0 != "PATH" && v.0 != "" && v.0 != "LC_ALL" && !v.0.starts_with("GIT_")]
+    let settings: Vec<(str, str)> = [("core.fsmonitor", "false"), ("core.hooksPath", "/dev/null"), ("core.preloadIndex", "false")]
+    for i in 0..settings.len() {
+        out.push("GIT_CONFIG_KEY_$i=${settings[i].0}")
+        out.push("GIT_CONFIG_VALUE_$i=${settings[i].1}")
+    }
+    out.push("GIT_CONFIG_COUNT=${settings.len()}")
+    out.push("GIT_NO_LAZY_FETCH=1")
+    // Without this, `lsof` prints accented folder names as escape codes that match no folder.
+    out.push("LC_ALL=en_US.UTF-8")
+    out.push("PATH=$search_path")
+    out
+}
+
+/// Where the git subcommand is in `args`, after `-C DIR` and `--no-optional-locks`. A `-c` could
+/// run a program, so it is left in place and refused as a subcommand.
+priv fn git_verb(args: Vec<str>) -> u64 {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "-C" { i += 2; continue }
+        if args[i] == "--no-optional-locks" { i += 1; continue }
+        break
+    }
+    i
+}
+
+priv fn arg(args: Vec<str>, i: u64) -> str { args.get_cloned(i) ?? "" }
+
+/// The complete list of commands this program can run.
+pub fn is_read_only(program: str, args: Vec<str>) -> bool {
+    match program {
+        "git" => {
+            let i = git_verb(args)
+            let verb = arg(args, i)
+            for a in args { if a.starts_with("--output") || a.starts_with("--upload-pack") { return false } }
+            // These two can call other programs unless told not to.
+            if verb == "log" || verb == "diff-tree" { return arg(args, i + 1) == "--no-ext-diff" && arg(args, i + 2) == "--no-textconv" && (verb == "diff-tree" || arg(args, i + 3) == "--no-show-signature") }
+            verb == "status" || verb == "rev-list" || verb == "rev-parse" || verb == "for-each-ref" || verb == "ls-files" || verb == "merge-base"
+                || (verb == "config" && args.len() == i + 5 && arg(args, i + 1) == "--list" && arg(args, i + 2) == "--name-only" && arg(args, i + 3) == "-z" && arg(args, i + 4) == "--show-scope")
+                || (verb == "worktree" && arg(args, i + 1) == "list")
+                || (verb == "merge-tree" && arg(args, i + 1) == "--write-tree")
+        },
+        "docker" => {
+            let i: u64 = if arg(args, 0) == "--context" { 2 } else { 0 }
+            let verb = arg(args, i)
+            let sub = arg(args, i + 1)
+            verb == "ps" || (verb == "context" && sub == "ls") || (verb == "system" && sub == "df")
+        },
+        "ps" | "lsof" | "vm_stat" => true,
+        "df" => args.len() == 2 && args[0] == "-k",
+        // `sysctl NAME=VALUE` changes settings; `-n NAME` only prints one.
+        "sysctl" => args.len() == 2 && args[0] == "-n" && !args[1].contains("="),
+        "osascript" => args.len() == 2 && args[0] == "-e" && args[1] == PICK_FOLDER,
+        _ => false,
+    }
+}
+
+const NO_ENTRY: i32 = 2
+const NOT_A_FOLDER: i32 = 20
+const TIMEOUT_NS: u64 = 60_000_000_000
+// Someone may browse for a while before choosing.
+const PICK_TIMEOUT_NS: u64 = 900_000_000_000
+/// Opens the standard macOS folder chooser and prints what was picked.
+pub const PICK_FOLDER: str = "POSIX path of (choose folder with prompt \"Which folder should tidy scan?\")"
+
+priv fn run(program: str, args: Vec<str>, search_path: str, env: Option<Vec<str>>) -> str needs { std.sys.Process, std.sys.Fs } fails { Refused } {
+    if !is_read_only(program, args) { fail .NotAllowed("$program ${std.text.join(args, " ")}") }
+    let cmd = std.sys.Command { args: args.clone(), timeout_ns: if program == "osascript" { PICK_TIMEOUT_NS } else { TIMEOUT_NS }, env: env.clone(), ..std.sys.command(locate(program, search_path)) }
+    try { std.sys.Process.run(cmd)?.stdout.clone() } catch {
+        std.sys.Nonzero { output } => fail .Failed("$program: ${output.stderr.trim()}"),
+        std.sys.IoError { kind, path } => fail .Failed(if kind is .NotFound { "$NOT_INSTALLED $path" } else { "could not run $path" }),
+    }
+}
+
+/// Whether every name in one NUL-separated list is in the other.
+pub fn all_among(names: str, others: str) -> bool {
+    let known: Set<str> = Set.new()
+    for n in others.split("\0") { let _ = known.insert(n.clone()) }
+    for n in names.split("\0") { if n.trim() != "" && !known.contains(n) { return false } }
+    true
+}
+
+/// How the failure starts when a program is not on this Mac at all.
+pub const NOT_INSTALLED: str = "could not find"
+
+/// Where `program` is, looking only in `search_path`. An app opened from the Dock starts with a
+/// short PATH, and a Docker that merely looks missing would make folders in use look safe.
+pub fn locate(program: str, search_path: str) -> str needs { std.sys.Fs } {
+    if program.starts_with("/") { return program.clone() }
+    for dir in search_path.split(":") {
+        let full = std.path.join(dir, program)
+        if dir != "" && (std.sys.Fs.exists(full) ?? false) { return full }
+    }
+    program.clone()
+}
+
+/// `environment` is what programs see. Everything is read once at the start, because parallel
+/// workers may not read the environment.
+pub layer Probe.Live(move environment: Vec<str>, move search_path: str, move home: str, move scratch: str): Probe needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc, walk.DarwinBulkSys } {
+    fn ask(program: str, args: Vec<str>) -> str fails { Refused } { run(program, args, search_path, .Some(environment.clone()))? }
+
+    fn home() -> str { home.clone() }
+
+    fn exists(path: str) -> bool { std.sys.Fs.exists(path) ?? false }
+
+    fn gone(path: str) -> bool { if (try std.os.lstat(path)) is .Err(e) { e.code == NO_ENTRY || e.code == NOT_A_FOLDER } else { false } }
+
+    fn real(path: str) -> Option<str> {
+        if std.sys.pal_watch_darwin_canonical(path) is .Some(p) { return .Some(p) }
+        // Only folders can be asked, so a file is found through the folder that holds it.
+        if std.sys.pal_watch_darwin_canonical(parent_of(path)) is .Some(up) { .Some(std.path.join(up, base_name(path))) } else { .None }
+    }
+
+    fn settings(path: str) -> Vec<str> {
+        let out: Vec<str> = []
+        let todo: Vec<str> = [path.clone()]
+        while (try todo.pop()).ok() is .Some(dir) {
+            for e in std.sys.Fs.list(dir) ?? [] {
+                let full = std.path.join(dir, e.name)
+                if e.kind is .Dir { todo.push(move full) } else if is_secret_file(e.name) {
+                    // Python packages bring certificates of their own.
+                    if e.name.starts_with(".env") || !full.contains("/.venv/") { out.push(move full) }
+                }
+            }
+        }
+        out
+    }
+
+    fn folders(path: str) -> Vec<str> {
+        let entries = std.sys.Fs.list(path) ?? []
+        [e.name.clone() for e in entries if e.kind is .Dir]
+    }
+
+    fn text(path: str) -> Option<str> {
+        try { .Some(std.sys.Fs.read_text(path)?) } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+    }
+
+    fn notes(path: str, skip: Vec<str>) -> Vec<str> {
+        let out: Vec<str> = []
+        let todo: Vec<str> = [path.clone()]
+        while (try todo.pop()).ok() is .Some(dir) {
+            for e in std.sys.Fs.list(dir) ?? [] {
+                let full = std.path.join(dir, e.name)
+                if e.kind is .Dir { if !skip.contains(e.name) { todo.push(move full) } }
+                else if e.kind is .File && e.name.ends_with(".md") { out.push(move full) }
+            }
+        }
+        out
+    }
+
+    fn measure(path: str, skip: Vec<str>) -> Option<Usage> { measure_tree(path, skip) }
+
+    fn peek(path: str, skip: Vec<str>, now: u64) -> Option<Listing> {
+        let buf = std.bytes.Bytes.new()
+        (try list_folder(path, skip, now, mut buf)).ok()
+    }
+
+    fn dig(path: str, skip: Vec<str>, now: u64) -> Option<Dig> { dig_tree(path, skip, now) }
+
+    fn born(path: str) -> u64 { birth(path) }
+
+    fn now() -> u64 { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+
+    /// `git merge-tree` stores the trees it computes. They go to the scratch folder, which `main`
+    /// removes at the end, so the repository itself is never written to.
+    fn adds_nothing(repo: str, common: str, into: str, head: str) -> Option<bool> {
+        try {
+            let env = environment.clone()
+            env.push("GIT_OBJECT_DIRECTORY=$scratch")
+            env.push("GIT_ALTERNATE_OBJECT_DIRECTORIES=$common/objects")
+            let before = run("git", ["-C", repo.clone(), "rev-parse", "$into^{tree}"], search_path, .Some(environment.clone()))?
+            let merged = run("git", ["-C", repo.clone(), "merge-tree", "--write-tree", into.clone(), head.clone()], search_path, .Some(env))?
+            if before.trim() != merged.trim() { return .Some(false) }
+            // Work that was committed and then undone on the same branch also merges to nothing, so
+            // every file the branch ever touched must still be part of what it changed.
+            let start = run("git", ["-C", repo.clone(), "merge-base", into.clone(), head.clone()], search_path, .Some(environment.clone()))?.trim().clone()
+            let touched = run("git", ["-C", repo.clone(), "log", "--no-ext-diff", "--no-textconv", "--no-show-signature", "--no-renames", "--format=", "--name-only", "-z", "$start..$head"], search_path, .Some(environment.clone()))?
+            let changed = run("git", ["-C", repo.clone(), "diff-tree", "--no-ext-diff", "--no-textconv", "--no-renames", "-r", "--name-only", "-z", start.clone(), head.clone()], search_path, .Some(environment.clone()))?
+            .Some(all_among(touched, changed))
+        } catch {
+            // A conflict exits non-zero: the work is certainly not all there.
+            Refused.Failed(_) => .Some(false),
+            Refused.NotAllowed(_) => .None,
+        }
+    }
+}

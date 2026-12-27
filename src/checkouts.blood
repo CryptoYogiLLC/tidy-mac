@@ -1,0 +1,122 @@
+/// Works out whether the Git checkouts found by a folder scan are still needed.
+namespace tidy
+
+/// What Git says about one checkout found on disk.
+/// `lonely` means it holds commits or stashes found nowhere else.
+pub struct Look { pub path: str, pub tree: Worktree, pub lonely: bool = false, pub origin: str = "", pub others: u64 = 0 }
+
+pub fn inspect_checkout(path: str, now: u64) -> Look needs { Probe } {
+    let r = open_repo(path)
+    let bad = Look { path: path.clone(), tree: Worktree { path: path.clone(), is_main: true }, lonely: true }
+    if r.problem != "" { return bad }
+    let .Ok(found) = try list_worktrees(r) else { return bad }
+    let origin = parse_origin(Probe.text(std.path.join(r.common, "config")) ?? "")
+    for f in found {
+        if f.path != path { continue }
+        let w = inspect_worktree(r, f, now)
+        if !w.is_main {
+            let kept = w.branch != "" || w.unpushed is .Some(0) || w.merged is .Ancestor || w.merged is .Content
+            return Look { path: path.clone(), tree: w, origin, lonely: !kept }
+        }
+        // The whole repository goes away with this folder, so every branch, tag and note counts, and
+        // so do the commits of worktrees that are missing. Fetched copies in `refs/prefetch` do not.
+        let args: Vec<str> = ["rev-list", "--count", "--exclude=refs/stash", "--exclude=refs/prefetch/*", "--all", "HEAD"]
+        for o in found { if o.head != "" { args.push(o.head.clone()) } }
+        args.push("--not")
+        args.push("--remotes")
+        w.unpushed = count(path, args)
+        w.merged = .No
+        let stashed = (try git(path, ["rev-parse", "--verify", "-q", "refs/stash"])) is .Ok(_)
+        // Submodules keep their commits here, even after they are taken out of the project.
+        let modules = Probe.folders(std.path.join(r.common, "modules")).len()
+        w.submodules = std.num.max(w.submodules, modules)
+        let live: u64 = 0
+        for o in found { if !o.missing && o.path != path { live += 1 } }
+        return Look { path: path.clone(), lonely: stashed || modules > 0 || !(w.unpushed is .Some(0)), tree: w, origin, others: live }
+    }
+    bad
+}
+
+/// `copies` is how many other checkouts on this Mac have the same origin.
+pub fn judge_checkout(l: Look, copies: u64) -> Call {
+    if !l.tree.is_main { return judge_worktree(l.tree) }
+    // A main folder is always `Keep` to `judge_worktree`, so ask about it as if it were a copy.
+    let w = l.tree.clone()
+    w.is_main = false
+    let c = judge_worktree(w)
+    if c.verdict is .Keep { return c }
+    if l.others > 0 { return Call { verdict: .Keep, why: ["${l.others} other worktree${if l.others == 1 { "" } else { "s" }} depend on it"] } }
+    if l.lonely && c.verdict is .Safe { return Call { verdict: .Check, why: ["holds stashed work or submodules"] } }
+    if c.verdict is .Check { return c }
+    if l.origin.starts_with("/") || l.origin.starts_with(".") || l.origin.starts_with("~") || l.origin.starts_with("file:") { return Call { verdict: .Check, why: ["cloned from another folder on this Mac, not from a server"] } }
+    if copies == 0 { return Call { verdict: .Check, why: ["everything is on the remote, but this is the only copy here"] } }
+    Call { verdict: .Safe, why: ["everything is on the remote", "$copies other cop${if copies == 1 { "y" } else { "ies" }} of this repository on this Mac"] }
+}
+
+/// The verdict on a checkout by itself, as if another copy existed. A cleanup compares this with
+/// what was reviewed.
+pub fn judge_alone(l: Look) -> Call { judge_checkout(l, 1) }
+
+/// Whether one of `paths` is still a copy of the repository in `l`.
+pub fn has_twin(l: Look, paths: Vec<str>, now: u64) -> bool needs { Probe } {
+    for p in paths {
+        if Probe.gone(p) { continue }
+        let o = inspect_checkout(p, now)
+        if o.origin != "" && same_origin(o.origin) == same_origin(l.origin) { return true }
+    }
+    false
+}
+
+/// When every copy of a repository could go, keeps the one used most recently.
+pub fn spare_one(mut out: Vec<(Look, Call)>) {
+    let stays: Set<str> = Set.new()
+    for x in out { if !(x.1.verdict is .Safe) || !x.0.tree.is_main { let _ = stays.insert(same_origin(x.0.origin)) } }
+    let best: Map<str, u64> = Map.new()
+    for i in 0..out.len() {
+        let k = same_origin(out[i].0.origin)
+        if stays.contains(k) { continue }
+        let idle = out[i].0.tree.idle_days ?? 0
+        if best.get_cloned(k) is .Some(j) && (out[j].0.tree.idle_days ?? 0) <= idle { continue }
+        best.insert(k, i)
+    }
+    for i in best.values_view() { out[i].1 = Call { verdict: .Check, why: ["everything is on the remote, but keep this copy if the others go"] } }
+}
+
+/// Judges every checkout in `paths`.
+pub fn look_at_checkouts(paths: Vec<str>) -> Vec<(Look, Call)> needs { Probe, std.tasks.Tasks } {
+    let now = Probe.now()
+    let looks = std.tasks.par_map_dynamic(paths, 1) { p => inspect_checkout(p, now) }
+    let problems: Vec<str> = []
+    let procs = find_processes(mut problems)
+    let listed = problems.len() == 0
+    let boxes: Vec<Container> = []
+    let known = find_containers(mut boxes, mut problems) && listed
+    let seen: Map<str, u64> = Map.new()
+    for l in looks { if l.origin != "" { let k = same_origin(l.origin); seen.insert(k.clone(), (seen.get_cloned(k) ?? 0) + 1) } }
+    let out: Vec<(Look, Call)> = []
+    for l in move looks {
+        l.tree.processes = ["${p.name} ${p.pid}" for p in procs if is_within(p.cwd, l.path)]
+        for c in boxes { if c.uses(l.path) { if c.is_stopped() { l.tree.stopped += 1 } else { l.tree.running += 1 } } }
+        let copies = if l.origin == "" { 0 } else { (seen.get_cloned(same_origin(l.origin)) ?? 1) - 1 }
+        let call = judge_checkout(l, copies)
+        if !known && call.verdict is .Safe { call = Call { verdict: .Check, why: ["could not see what is running"] } }
+        out.push((l, call))
+    }
+    spare_one(mut out)
+    for x in mut out { x.0.tree.call = x.1.clone() }
+    out
+}
+
+/// Puts what Git said next to the folders it belongs to, then judges the folders around them.
+pub fn attach(mut scan: Scan, looks: Vec<(Look, Call)>, home: str) {
+    let at: Map<str, u64> = Map.new()
+    for i in 0..looks.len() { at.insert(looks[i].0.path.clone(), i) }
+    for it in mut scan.items {
+        let .Some(i) = at.get_cloned(it.path) else { continue }
+        it.tree = .Some(looks[i].0.tree.clone())
+        it.lonely = looks[i].0.lonely
+        it.origin = looks[i].0.origin.clone()
+        it.call = .Some(looks[i].1.clone())
+    }
+    judge_all(mut scan, home)
+}

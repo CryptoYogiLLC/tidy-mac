@@ -1,0 +1,344 @@
+/// Gathers every fact and joins them: which process and container belongs to which worktree.
+namespace tidy
+
+@derive(Show, std.Json)
+pub struct Workspace {
+    pub repos: Vec<str> = [],
+    pub worktrees: Vec<Worktree> = [],
+    pub branches: Vec<Branch> = [],
+    pub processes: Vec<Proc> = [],
+    /// False when processes or containers could not be listed, in which case nothing is called safe.
+    pub processes_known: bool = true,
+    pub containers: Vec<Container> = [],
+    /// Caches and virtual disks, when sizes were asked for.
+    pub places: Vec<Place> = [],
+    /// What could not be read, so a gap is never mistaken for "nothing there".
+    pub problems: Vec<str> = [],
+}
+
+/// `base` is the default branch's ref, and `landed` every commit already in it.
+pub struct Repo { path: str, common: str, base: str = "", landed: Set<str> = Set.new(), problem: str = "" }
+
+pub fn git(dir: str, rest: Vec<str>) -> str needs { Probe } fails { Refused } {
+    let args: Vec<str> = ["-C", dir.clone(), "--no-optional-locks"]
+    args.append_cloned(rest)
+    Probe.ask("git", args)?
+}
+
+/// Why Git should not be run on the files in `dir`, or empty. Asking runs nothing.
+priv fn distrust(dir: str) -> str needs { Probe } {
+    let .Ok(text) = try git(dir, ["config", "--list", "--name-only", "-z", "--show-scope"]) else { return "its Git settings could not be read" }
+    let key = risky_setting(text)
+    if key == "" { "" } else { "not inspected, because its own Git settings include $key" }
+}
+
+/// Every repository directly inside `root` or one folder below, listed once however many of its
+/// worktrees are found.
+pub fn find_repos(root: str) -> Vec<Repo> needs { Probe, std.tasks.Tasks } {
+    let dirs: Vec<str> = []
+    for name in Probe.folders(root) {
+        let dir = std.path.join(root, name)
+        if Probe.exists(std.path.join(dir, ".git")) { dirs.push(move dir) } else {
+            for inner in Probe.folders(dir) {
+                let deep = std.path.join(dir, inner)
+                if Probe.exists(std.path.join(deep, ".git")) { dirs.push(move deep) }
+            }
+        }
+    }
+    let found = std.tasks.par_map_dynamic(dirs, 1) { dir => open_repo(dir) }
+    let seen: Set<str> = Set.new()
+    let out: Vec<Repo> = []
+    for r in move found { if r.common == "" || seen.insert(r.common.clone()) { out.push(move r) } }
+    out
+}
+
+pub fn open_repo(dir: str) -> Repo needs { Probe } {
+    let why = distrust(dir)
+    if why != "" { return Repo { path: dir.clone(), common: "", problem: why } }
+    try {
+        let common = git(dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?.trim().clone()
+        let listed = parse_worktrees(dir, git(dir, ["worktree", "list", "--porcelain", "-z"])?)
+        let main = if listed.len() > 0 { listed[0].path.clone() } else { dir.clone() }
+        // The main folder can have settings that a linked worktree does not see, and commits are compared there.
+        let also = if main == dir { "" } else { distrust(main) }
+        if also != "" { return Repo { path: main, common: "", problem: also } }
+        let base = default_branch(dir)
+        let landed: Set<str> = Set.new()
+        if base != "" {
+            for h in git(dir, ["for-each-ref", "--merged", base.clone(), "--format=%(objectname)", "refs/heads"])?.lines() { let _ = landed.insert(h.clone()) }
+        }
+        Repo { path: main, common, base, landed }
+    } catch {
+        Refused.NotAllowed(c) => Repo { path: dir.clone(), common: "", problem: "refused: $c" },
+        Refused.Failed(m) => Repo { path: dir.clone(), common: "", problem: m.clone() },
+    }
+}
+
+/// The remote's default branch as a ref, or empty when the repository has none.
+priv fn default_branch(dir: str) -> str needs { Probe } {
+    for name in ["origin/HEAD", "origin/main", "origin/master", "main", "master"] {
+        let r = try git(dir, ["rev-parse", "--abbrev-ref", "--verify", "-q", name.clone()])
+        if r is .Ok(s) { if s.trim() != "" { return s.trim().clone() } }
+    }
+    ""
+}
+
+pub fn count(dir: str, rest: Vec<str>) -> Option<u64> needs { Probe } {
+    let r = try git(dir, rest)
+    if r is .Ok(s) { (try std.text.parse_u64(s.trim())).ok() } else { .None }
+}
+
+/// Whether `head` is on a remote, and whether its work is in the default branch.
+priv fn commit_facts(repo: Repo, head: str) -> (Option<u64>, Merged) needs { Probe } {
+    let landed = repo.landed.contains(head)
+    if landed && repo.base.starts_with("origin/") { return (.Some(0), Merged.Ancestor) }
+    let unpushed = count(repo.path, ["rev-list", "--count", head.clone(), "--not", "--remotes"])
+    if landed { return (unpushed, Merged.Ancestor) }
+    if repo.base == "" || head == "" { return (unpushed, Merged.Unknown) }
+    // Detached commits belong to no branch, so `landed` does not cover them.
+    if count(repo.path, ["rev-list", "--count", head.clone(), "--not", repo.base.clone()]) is .Some(0) {
+        return (unpushed, Merged.Ancestor)
+    }
+    match Probe.adds_nothing(repo.path, repo.common, repo.base, head) {
+        .Some(yes) => (unpushed, if yes { Merged.Content } else { Merged.No }),
+        .None => (unpushed, Merged.Unknown),
+    }
+}
+
+/// When the worktree last committed, switched branch or rebased.
+priv fn last_active(repo: Repo, w: Worktree) -> Option<u64> needs { Probe } {
+    let dir = if w.is_main { repo.common.clone() } else {
+        parse_git_link(Probe.text(std.path.join(w.path, ".git")) ?? "") ?? ""
+    }
+    if dir == "" { return .None }
+    parse_last_move(Probe.text(std.path.join(dir, "logs/HEAD")) ?? "")
+}
+
+pub fn inspect_worktree(repo: Repo, found: Worktree, now: u64) -> Worktree needs { Probe } {
+    let w = found.clone()
+    // Git also calls a folder missing when it merely cannot reach it.
+    w.missing = Probe.gone(w.path)
+    if !w.missing && distrust(w.path) == "" {
+        let status = try git(w.path, ["status", "--porcelain", "-z", "--untracked-files=normal", "--ignored=matching", "--ignore-submodules=all"])
+        let index = try git(w.path, ["ls-files", "-v", "-s", "-z"])
+        if status is .Ok(text) && index is .Ok(listed) {
+            let st = parse_status(text)
+            w.changed = .Some(st.changed)
+            w.secrets = st.secrets.clone()
+            for p in st.rebuilt { for f in Probe.settings(std.path.join(w.path, p)) { w.secrets.push(f[w.path.len() + 1..].clone()) } }
+            w.extras = st.extras.clone()
+            let (hidden, submodules) = parse_index(listed)
+            w.hidden = hidden
+            w.submodules = submodules
+        }
+        w.idle_days = days_since(last_active(repo, w), now)
+    }
+    let (unpushed, merged) = commit_facts(repo, w.head)
+    w.unpushed = unpushed
+    w.merged = merged
+    // Git's own status skips repositories inside ignored folders. Looking for them reads every
+    // folder, so it is done only for a worktree that would otherwise be called safe.
+    if judge_worktree(w).verdict is .Safe {
+        match Probe.dig(w.path, [], now) {
+            .Some(d) => {
+                for x in d.items { if x.kind is .Checkout && x.path != w.path { w.nested += 1 } }
+                if d.denied.len() + d.sum.denied > 0 { w.changed = .None }
+            },
+            .None => w.changed = .None,
+        }
+    }
+    w
+}
+
+pub fn inspect_branch(repo: Repo, found: Branch) -> Branch needs { Probe } {
+    let b = found.clone()
+    if !b.checked_out && !b.is_default {
+        let (unpushed, merged) = commit_facts(repo, b.head)
+        b.unpushed = unpushed
+        b.merged = merged
+    }
+    b.call = judge_branch(b)
+    b
+}
+
+pub fn list_worktrees(repo: Repo) -> Vec<Worktree> needs { Probe } fails { Refused } {
+    parse_worktrees(repo.path, git(repo.path, ["worktree", "list", "--porcelain", "-z"])?)
+}
+
+pub fn list_branches(repo: Repo, now: u64) -> Vec<Branch> needs { Probe } fails { Refused } {
+    let format = "--format=%(refname:short)%00%(objectname)%00%(committerdate:unix)%00%(worktreepath)"
+    let base = if repo.base.starts_with("origin/") { repo.base[7..].clone() } else { repo.base.clone() }
+    parse_branches(repo.path, base, now, git(repo.path, ["for-each-ref", format, "refs/heads"])?)
+}
+
+struct RepoFacts { worktrees: Vec<Worktree>, branches: Vec<Branch>, problems: Vec<str> }
+
+priv fn inspect_repo(repo: Repo, now: u64) -> RepoFacts needs { Probe, std.tasks.Tasks } {
+    let out = RepoFacts { worktrees: [], branches: [], problems: [] }
+    if repo.problem != "" {
+        out.problems.push("${repo.path}: ${repo.problem}")
+        return out
+    }
+    let trees = try list_worktrees(repo)
+    if trees is .Ok(found) {
+        out.worktrees = std.tasks.par_map_dynamic(found, 1) { w => inspect_worktree(repo, w, now) }
+    } else { out.problems.push("${repo.path}: could not list worktrees") }
+
+    let refs = try list_branches(repo, now)
+    if refs is .Ok(found) {
+        out.branches = std.tasks.par_map_dynamic(found, 4) { b => inspect_branch(repo, b) }
+    } else { out.problems.push("${repo.path}: could not list branches") }
+    out
+}
+
+pub fn find_processes(mut problems: Vec<str>) -> Vec<Proc> needs { Probe } {
+    let listed = try Probe.ask("ps", ["-axo", "pid=,ppid=,etime=,rss=,comm="])
+    let .Ok(text) = listed else { problems.push("could not list processes"); return [] }
+    // `lsof` exits non-zero when it cannot read some other user's process; `-w` keeps it quiet.
+    let folders = try Probe.ask("lsof", ["-w", "-a", "-d", "cwd", "-Fpn"])
+    let .Ok(cwds) = folders else { problems.push("could not read process folders"); return [] }
+    let by_pid = parse_cwds(cwds)
+    let out: Vec<Proc> = []
+    for p in move parse_ps(text) {
+        p.cwd = by_pid.get_cloned(p.pid) ?? ""
+        if p.cwd != "" && p.cwd != "/" { out.push(move p) }
+    }
+    out
+}
+
+/// The Docker contexts that are switched on.
+priv fn docker_contexts() -> Vec<str> needs { Probe } fails { Refused } {
+    let out: Vec<str> = []
+    for line in Probe.ask("docker", ["context", "ls", "--format", "{{.Name}}\t{{.DockerEndpoint}}"])?.lines() {
+        let f = line.split("\t")
+        // A context whose socket is absent is simply switched off, not a problem.
+        if f.len() == 2 && !(f[1].starts_with("unix://") && Probe.gone(f[1][7..].clone())) { out.push(f[0].clone()) }
+    }
+    out
+}
+
+/// A folder as the disk spells it. Docker keeps whatever spelling it was given, and Docker Desktop
+/// puts `/host_mnt` in front.
+priv fn on_disk(path: str) -> str needs { Probe } {
+    if path == "" { return "" }
+    let p = if path.starts_with("/host_mnt/") { path["/host_mnt".len()..].clone() } else { path.clone() }
+    Probe.real(p) ?? p
+}
+
+/// Every container. Returns false when a Docker that is installed did not answer, because it could
+/// be running something anywhere.
+pub fn find_containers(mut found: Vec<Container>, mut problems: Vec<str>) -> bool needs { Probe } {
+    let r = try docker_contexts()
+    let .Ok(contexts) = r else {
+        let absent = r is .Err(Refused.Failed(m)) && m.starts_with(NOT_INSTALLED)
+        problems.push(if absent { "Docker is not installed" } else { "Docker did not answer" })
+        return absent
+    }
+    let format = "{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Label \"com.docker.compose.project\"}}\t{{.Label \"com.docker.compose.project.working_dir\"}}\t{{.ID}}\t{{.Mounts}}"
+    let answered = true
+    for name in contexts {
+        let listed = try Probe.ask("docker", ["--context", name.clone(), "ps", "-a", "--no-trunc", "--format", format.clone()])
+        let .Ok(text) = listed else { problems.push("Docker context $name did not answer"); answered = false; continue }
+        for c in move parse_containers(name, text) {
+            c.dir = on_disk(c.dir)
+            c.mounts = [on_disk(p) for p in c.mounts]
+            c.dir_exists = c.dir == "" || !Probe.gone(c.dir)
+            c.call = judge_container(c)
+            found.push(move c)
+        }
+    }
+    answered
+}
+
+/// Whether `c` was started from `path` or can see a folder inside it.
+pub fn Container.uses(c: Container, path: str) -> bool {
+    if is_within(c.dir, path) { return true }
+    for m in c.mounts { if is_within(m, path) { return true } }
+    false
+}
+
+/// Adds each worktree's disk space. A nested worktree is counted only as itself.
+pub fn measure_all(mut trees: Vec<Worktree>) needs { Probe, std.tasks.Tasks } {
+    let paths = [w.path.clone() for w in trees]
+    let sizes = std.tasks.par_map_dynamic(trees, 1) { w =>
+        if w.missing { Option<Usage>.None } else { Probe.measure(w.path, [p.clone() for p in paths if p != w.path && is_within(p, w.path)]) }
+    }
+    for i in 0..trees.len() { trees[i].usage = sizes[i] }
+}
+
+const CACHE: str = "cache, usually re-downloadable"
+
+/// Folders worth measuring, relative to the home folder, each with a note.
+pub fn place_list(home: str) -> Vec<(str, str)> needs { Probe } {
+    let want: Vec<(str, str)> = [
+        (".npm", CACHE), ("Library/pnpm", CACHE), (".cache", CACHE), ("Library/Caches", "caches for every app"),
+        (".claude/projects", "agent conversations"), (".codex/sessions", "agent conversations"),
+    ]
+    let disks = ".colima/_lima/_disks"
+    for d in Probe.folders(std.path.join(home, disks)) { want.push((std.path.join(disks, d), "Colima virtual disk: may hold databases")) }
+    want
+}
+
+/// Space that Docker could release inside its virtual disk. The disk itself is listed separately.
+pub fn docker_places() -> Vec<Place> needs { Probe } {
+    let out: Vec<Place> = []
+    let .Ok(contexts) = try docker_contexts() else { return out }
+    for name in contexts {
+        let args: Vec<str> = ["--context", name.clone(), "system", "df", "--format", "{{.Type}}\t{{.TotalCount}}\t{{.Active}}\t{{.Size}}\t{{.Reclaimable}}"]
+        if (try Probe.ask("docker", args)) is .Ok(text) { out.append_move(parse_docker_df(name, text)) }
+    }
+    out
+}
+
+/// Caches and virtual disks worth knowing about, largest first. Absent ones are left out.
+pub fn find_places(home: str) -> Vec<Place> needs { Probe, std.tasks.Tasks } {
+    let want = place_list(home)
+    let sized = std.tasks.par_map_dynamic(want, 1) { w => Probe.measure(std.path.join(home, w.0), []) }
+    let out: Vec<Place> = []
+    for i in 0..want.len() {
+        if sized[i] is .Some(u) { out.push(Place { path: std.path.join(home, want[i].0), note: want[i].1.clone(), usage: u }) }
+    }
+    out.append_move(docker_places())
+    out.sort_by { a, b => b.usage.own.cmp(a.usage.own) }
+    out
+}
+
+/// Attaches processes and containers to the worktree that holds their folder, then judges it.
+/// Safe to call again after more facts arrive.
+pub fn link(mut m: Workspace) {
+    for w in mut m.worktrees { w.processes = []; w.running = 0; w.stopped = 0 }
+    for p in m.processes {
+        if owner_of(p.cwd, m.worktrees) is .Some(i) { m.worktrees[i].processes.push("${p.name} ${p.pid}") }
+    }
+    for c in m.containers {
+        let used: Set<u64> = Set.new()
+        if owner_of(c.dir, m.worktrees) is .Some(i) { let _ = used.insert(i) }
+        for p in c.mounts { if owner_of(p, m.worktrees) is .Some(i) { let _ = used.insert(i) } }
+        for i in 0..m.worktrees.len() {
+            if !used.contains(i) { continue }
+            if c.is_stopped() { m.worktrees[i].stopped += 1 } else { m.worktrees[i].running += 1 }
+        }
+    }
+    for w in mut m.worktrees {
+        w.call = judge_worktree(w)
+        if !m.processes_known && w.call.verdict is .Safe { w.call = Call { verdict: .Check, why: ["could not see what is running"] } }
+    }
+}
+
+pub fn scan(root: str) -> Workspace needs { Probe, std.tasks.Tasks } {
+    let m = Workspace {}
+    let now = Probe.now()
+    for repo in find_repos(root) {
+        let facts = inspect_repo(repo, now)
+        m.repos.push(repo.path.clone())
+        m.worktrees.append_move(move facts.worktrees)
+        m.branches.append_move(move facts.branches)
+        m.problems.append_move(move facts.problems)
+    }
+    let before = m.problems.len()
+    m.processes = find_processes(mut m.problems)
+    let listed = m.problems.len() == before
+    m.processes_known = find_containers(mut m.containers, mut m.problems) && listed
+    link(mut m)
+    m
+}

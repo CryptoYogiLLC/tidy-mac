@@ -1,0 +1,42 @@
+/// Puts text on the clipboard, and keeps a copy in a file for agents that read files.
+namespace tidy
+
+pub shareable service Desk {
+    fn copy(text: str) fails { Refused };
+    /// The previous scan of `root`, or empty.
+    fn recall(root: str) -> str;
+    fn keep(root: str, text: str) fails { Refused };
+}
+
+/// Where the scan of `root` is remembered.
+priv fn scan_file(dir: str, root: str) -> str { std.path.join(dir, "scan${root.replace("%", "%25").replace("/", "%2F")}.txt") }
+
+/// Saves a file that only this user can read.
+priv fn save(path: str, text: str) needs { std.os.Libc } fails { std.os.Errno } { std.os.replace_file_bytes_with_mode(path, text, .Synced, 0o600)? }
+
+pub layer Desk.Live(move file: str, move scans: str): Desk needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    fn copy(text: str) fails { Refused } {
+        try {
+            save(file, text)?
+            // The path is passed as an argument, so the shell never reads it as part of the script.
+            let args: Vec<str> = ["-c", "LC_CTYPE=UTF-8 /usr/bin/pbcopy < \"$1\"", "tidy", file.clone()]
+            let _ = std.sys.Process.run(std.sys.Command { args, timeout_ns: 10_000_000_000, ..std.sys.command("/bin/sh") })?
+        } catch {
+            std.sys.IoError { path, .. } => fail .Failed("could not run $path"),
+            std.os.Errno { .. } => fail .Failed("could not write $file"),
+            std.sys.Nonzero { output } => fail .Failed("could not copy: ${output.stderr.trim()}"),
+        }
+    }
+
+    fn recall(root: str) -> str { std.sys.Fs.read_text(scan_file(scans, root)) ?? "" }
+
+    fn keep(root: str, text: str) fails { Refused } {
+        try {
+            std.sys.Fs.make_dir_all(scans)?
+            save(scan_file(scans, root), text)?
+        } catch {
+            std.sys.IoError { path, .. } => fail .Failed("could not save this scan at $path"),
+            std.os.Errno { .. } => fail .Failed("could not save this scan in $scans"),
+        }
+    }
+}

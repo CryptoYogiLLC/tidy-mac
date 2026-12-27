@@ -1,0 +1,41 @@
+namespace tidy
+
+test "reading commands are allowed" {
+    assert is_read_only("git", ["-C", "/r", "--no-optional-locks", "status"])
+    assert is_read_only("git", ["-C", "/r", "worktree", "list"])
+    assert is_read_only("docker", ["--context", "c", "ps", "-a"])
+}
+
+test "every command that changes something is refused" {
+    let git: Vec<str> = ["push", "fetch", "gc", "checkout", "clean", "reset", "stash", "branch", "config", "update-ref"]
+    for verb in git { assert !is_read_only("git", ["-C", "/r", verb.clone()]) }
+    assert !is_read_only("git", ["-C", "/r", "worktree", "remove", "/x"])
+    assert !is_read_only("git", ["-C", "/r", "worktree", "prune"])
+    assert !is_read_only("git", ["-C", "status", "push"])
+    assert !is_read_only("git", ["-C", "/r", "log"]) && !is_read_only("git", ["-C", "/r", "diff-tree", "--ext-diff"])
+    let docker: Vec<str> = ["rm", "rmi", "stop", "kill", "exec", "run", "volume", "compose", "start"]
+    for verb in docker { assert !is_read_only("docker", ["--context", "c", verb.clone()]) }
+    assert !is_read_only("docker", ["system", "prune"])
+    assert !is_read_only("docker", ["context", "rm"])
+    for p in ["rm", "sh", "kill", "colima", ""] { assert !is_read_only(p, []) }
+}
+
+test "the live layer refuses a forbidden command before running it" {
+    provide { std.sys.SystemProcess, std.sys.Fs.Empty } {
+        let r = try run("git", ["push"], "/usr/bin", .None)
+        assert r is .Err(Refused.NotAllowed(_))
+    }
+}
+
+test "no Git setting can be passed on the command line" {
+    assert !is_read_only("git", ["-C", "/r", "-c", "core.fsmonitor=/tmp/evil", "status"])
+    assert !is_read_only("git", ["-c", "alias.status=!rm", "status"])
+    assert is_read_only("git", ["-C", "/r", "config", "--list", "--name-only", "-z", "--show-scope"])
+    assert !is_read_only("git", ["-C", "/r", "config", "--list", "--name-only", "-z", "--show-scope", "--edit"])
+}
+
+test "programs start without the caller's Git variables" {
+    let env = safe_environment([("GIT_DIR", "/evil"), ("HOME", "/h"), ("PATH", "/x")], "/usr/bin")
+    assert env.contains("HOME=/h") && env.contains("PATH=/usr/bin") && !env.contains("GIT_DIR=/evil") && !env.contains("PATH=/x")
+    assert env.contains("GIT_CONFIG_KEY_0=core.fsmonitor") && env.contains("GIT_CONFIG_VALUE_0=false")
+}

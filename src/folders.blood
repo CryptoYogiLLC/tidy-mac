@@ -1,0 +1,319 @@
+/// Sizes of every folder below a chosen place, where recent growth went, and what looks like
+/// leftovers. Only repositories and items of `KEEP_BYTES` or more are kept, so a whole disk still
+/// fits in memory.
+namespace tidy
+
+pub const KEEP_BYTES: u64 = 20_971_520
+const DAY: u64 = 86_400
+/// The three spans of "recent", in days.
+pub const SPANS: [u64; 3] = [1, 7, 30]
+/// Folders listed one by one before the rest is shared between workers.
+const PARTS: u64 = 1500
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Kind { Plain, Checkout, Rebuilt, Cache, Temporary, Machine }
+
+/// Space used below a folder, and how much of it is new within each of `SPANS`.
+@derive(Copy)
+pub struct Sum { pub bytes: u64 = 0, pub files: u64 = 0, pub fresh: [u64; 3] = [0; 3], pub denied: u64 = 0 }
+
+pub fn Sum.add(mut s: Sum, other: Sum) {
+    s.bytes += other.bytes
+    s.files += other.files
+    s.denied += other.denied
+    for i in 0..3 { s.fresh[i] += other.fresh[i] }
+}
+
+/// A folder or large file worth showing.
+@derive(Show)
+pub struct Item {
+    pub path: str,
+    /// The folder that holds it.
+    pub dir: str = "",
+    pub folder: bool = true,
+    pub kind: Kind = Kind.Plain,
+    pub bytes: u64 = 0,
+    pub files: u64 = 0,
+    pub fresh: [u64; 3] = [0; 3],
+    /// Size in the previous scan of the same place, when there was one.
+    pub was: Option<u64> = .None,
+    /// Set for Git checkouts once they have been looked at.
+    pub tree: Option<Worktree> = .None,
+    /// Holds commits or stashes that exist nowhere else.
+    pub lonely: bool = false,
+    pub origin: str = "",
+    pub call: Option<Call> = .None,
+}
+
+/// One folder's direct contents.
+pub struct Listing { pub sum: Sum = Sum {}, pub subs: Vec<str> = [], pub big: Vec<Item> = [], pub git: bool = false }
+
+/// Everything below one folder.
+pub struct Dig { pub sum: Sum, pub items: Vec<Item>, pub denied: Vec<str> }
+
+pub struct Scan {
+    pub root: str,
+    pub at: u64 = 0,
+    /// When the previous scan of this place ran, or 0.
+    pub before: u64 = 0,
+    pub items: Vec<Item> = [],
+    pub denied: Vec<str> = [],
+    pub stopped: bool = false,
+}
+
+/// What the scan list shows.
+@derive(Copy, Eq)
+pub enum Lens { Inside, Day, Week, Month, Grown, Leftovers }
+
+pub fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+pub fn parent_of(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) != '/' { end -= 1 }
+    if end <= 1 { "/" } else { path[0..end - 1].clone() }
+}
+
+priv fn is_disk_image(name: str) -> bool {
+    let low = std.text.lower(name)
+    for end in [".raw", ".vmdk", ".qcow2", ".vdi", ".vhd", ".vhdx", ".hdd", ".utm", ".pvm", ".vmwarevm", ".sparsebundle", ".sparseimage"] { if low.ends_with(end) { return true } }
+    false
+}
+
+/// What a path is, going by names that only tools use.
+pub fn kind_of(path: str, git: bool) -> Kind {
+    if git { return .Checkout }
+    let name = base_name(path)
+    let up = base_name(parent_of(path))
+    if name == "_disks" || up == "_disks" || name == "datadisk" || is_disk_image(name) { return .Machine }
+    match name {
+        "node_modules" | ".next" | ".turbo" | "DerivedData" | "__pycache__" | ".venv" | ".pytest_cache" | ".mypy_cache" => return .Rebuilt,
+        ".cache" | "Caches" | ".npm" | ".pnpm-store" => return .Cache,
+        _ => {},
+    }
+    if up == "Caches" || up == ".cache" { return .Cache }
+    if path == "/private/tmp" || path == "/private/var/folders" || parent_of(path) == "/private/tmp" { return .Temporary }
+    .Plain
+}
+
+pub fn kind_note(k: Kind) -> str {
+    match k {
+        .Plain => "",
+        .Checkout => "Git checkout",
+        .Rebuilt => "installed or built by tools, which can make it again",
+        .Cache => "cache, usually re-downloadable",
+        .Temporary => "temporary files",
+        .Machine => "virtual disk: may hold databases",
+    }
+}
+
+/// Turns a finished folder into an item. A folder made recently is new in full, whatever the dates
+/// on its files say: unpacked archives keep the dates they were packed with.
+pub fn finish(path: str, mut sum: Sum, git: bool, born: u64, now: u64) -> Item {
+    for i in 0..3 { if born > 0 && born + SPANS[i] * DAY > now { sum.fresh[i] = sum.bytes } }
+    Item { path: path.clone(), dir: if path == "/" { "" } else { parent_of(path) }, kind: kind_of(path, git), bytes: sum.bytes, files: sum.files, fresh: sum.fresh }
+}
+
+struct Shallow { path: str, listing: Listing }
+
+/// Measures everything below `root`. `stop` ends it early once anything is sent there.
+pub fn survey(root: str, skip: Vec<str>, inbox: std.sync.Channel<Msg>, stop: std.sync.Channel<bool>) -> Scan needs { Probe, std.tasks.Tasks, Bell } {
+    let now = Probe.now()
+    let out = Scan { root: root.clone(), at: now }
+    let shallow: Vec<Shallow> = []
+    let level: Vec<str> = [root.clone()]
+    for _ in 0..8 {
+        if level.len() == 0 || level.len() >= PARTS || stop.len() > 0 { break }
+        let listed = std.tasks.par_map_dynamic(level, 1) { p => Probe.peek(p, skip, now) }
+        let next: Vec<str> = []
+        let at: u64 = 0
+        for l in move listed {
+            if move l is .Some(x) {
+                for s in x.subs { next.push(s.clone()) }
+                shallow.push(Shallow { path: level[at].clone(), listing: x })
+            } else { out.denied.push(level[at].clone()) }
+            at += 1
+        }
+        level = next
+    }
+    let total = level.len()
+    say(inbox, Msg.Walked { sum: Sum {}, total })
+    let dug = std.tasks.par_map_dynamic(level, 1) { p =>
+        let d: Option<Dig> = if stop.len() > 0 { .None } else { Probe.dig(p, skip, now) }
+        if d is .Some(x) { say(inbox, Msg.Walked { sum: x.sum, total }) }
+        d
+    }
+    out.stopped = stop.len() > 0
+    let sums: Map<str, Sum> = Map.new()
+    let at: u64 = 0
+    for d in move dug {
+        if move d is .Some(x) {
+            sums.insert(level[at].clone(), x.sum)
+            out.items.append_move(move x.items)
+            for p in x.denied { out.denied.push(p.clone()) }
+        } else if !out.stopped { out.denied.push(level[at].clone()) }
+        at += 1
+    }
+    // Deepest first, so every folder's subfolders are already added up.
+    for i in 0..shallow.len() {
+        let s = shallow[shallow.len() - 1 - i]
+        let sum = s.listing.sum
+        for sub in s.listing.subs { if sums.get_cloned(sub) is .Some(x) { sum.add(x) } }
+        if sum.bytes >= KEEP_BYTES || s.listing.git || s.path == root {
+            out.items.push(finish(s.path, mut sum, s.listing.git, Probe.born(s.path), now))
+        }
+        sums.insert(s.path.clone(), sum)
+        for b in s.listing.big { out.items.push(b.clone()) }
+    }
+    out
+}
+
+/// Adds the sizes from the previous scan, saved by `record`.
+pub fn compare(mut scan: Scan, text: str) {
+    let lines = text.lines()
+    if lines.len() == 0 { return }
+    let .Some(at) = num(lines[0]) else { return }
+    let old: Map<str, u64> = Map.new()
+    for i in 1..lines.len() {
+        let .Some(tab) = place_of(lines[i], "\t") else { continue }
+        if num(lines[i][0..tab]) is .Some(n) { old.insert(lines[i][tab + 1..].clone(), n) }
+    }
+    scan.before = at
+    for it in mut scan.items { it.was = .Some(old.get_cloned(it.path) ?? 0) }
+}
+
+pub fn record(scan: Scan) -> str {
+    let o = "${scan.at}\n"
+    for it in scan.items { if !it.path.contains("\n") { o.push("${it.bytes}\t${it.path}\n") } }
+    o
+}
+
+/// Space macOS counts as used on the start-up disk that a scan of all of it could not see: locked
+/// folders such as the Trash and Spotlight's index, snapshots, and swap.
+pub fn unseen(scan: Scan, m: Mac) -> Option<u64> {
+    if scan.root != "/" || scan.stopped { return .None }
+    let .Some(total) = m.disk_total else { return .None }
+    for it in scan.items { if it.path == "/" { let used = total - m.disk_free; return .Some(if used > it.bytes { used - it.bytes } else { 0 }) } }
+    .None
+}
+
+pub fn measure_of(it: Item, lens: Lens) -> u64 {
+    match lens {
+        .Inside | .Leftovers => it.bytes,
+        .Day => it.fresh[0],
+        .Week => it.fresh[1],
+        .Month => it.fresh[2],
+        .Grown => if it.was is .Some(n) && it.bytes > n { it.bytes - n } else { 0 },
+    }
+}
+
+/// Small repositories are in a scan for safety's sake, and would only clutter a list of sizes.
+priv fn is_listed(it: Item) -> bool { !(it.kind is .Checkout) || it.bytes >= KEEP_BYTES }
+
+/// The items directly inside `dir`.
+pub fn inside(scan: Scan, dir: str) -> Vec<u64> { [i for i in 0..scan.items.len() if scan.items[i].dir == dir && scan.items[i].path != dir && is_listed(scan.items[i])] }
+
+priv fn find_item(scan: Scan, path: str) -> Option<u64> {
+    for i in 0..scan.items.len() { if scan.items[i].path == path { return .Some(i) } }
+    .None
+}
+
+/// How many items inside a folder may share the blame before the folder is named instead.
+const FEW: u64 = 6
+
+/// The items that explain `lens` best: it goes down from the top for as long as a few items inside
+/// a folder account for most of it, and stops at things that make sense as a whole. Anything under
+/// a five-hundredth of the total is left out.
+pub fn culprits(scan: Scan, lens: Lens) -> Vec<u64> {
+    let floor = KEEP_BYTES
+    if find_item(scan, scan.root) is .Some(i) { floor = std.num.max(KEEP_BYTES, measure_of(scan.items[i], lens) / 500) }
+    let kids: Map<str, Vec<u64>> = Map.new()
+    for i in 0..scan.items.len() {
+        if measure_of(scan.items[i], lens) < floor { continue }
+        let v = kids.get_cloned(scan.items[i].dir) ?? []
+        v.push(i)
+        kids.insert(scan.items[i].dir.clone(), v)
+    }
+    let out: Vec<u64> = []
+    let todo: Vec<u64> = []
+    if find_item(scan, scan.root) is .Some(i) { todo.push(i) }
+    while (try todo.pop()).ok() is .Some(i) {
+        let it = scan.items[i]
+        let mine = measure_of(it, lens)
+        if mine < floor { continue }
+        let below = kids.get_cloned(it.path) ?? []
+        below.sort_by { a, b => measure_of(scan.items[b], lens).cmp(measure_of(scan.items[a], lens)) }
+        let covered: u64 = 0
+        for n in 0..std.num.min(FEW, below.len()) { covered += measure_of(scan.items[below[n]], lens) }
+        if it.path == scan.root || (it.kind is .Plain && covered * 4 >= mine * 3) { for k in below { todo.push(k) } } else { out.push(i) }
+    }
+    out
+}
+
+/// Items with a verdict that could be cleaned up, leaving out anything inside another one.
+pub fn leftovers(scan: Scan, home: str) -> Vec<u64> {
+    let picked: Set<str> = Set.new()
+    for it in scan.items {
+        if is_listed(it) && it.call is .Some(c) && !(c.verdict is .Keep) && plan_item(it, scan, home) is .Ready { .. } { let _ = picked.insert(it.path.clone()) }
+    }
+    let out: Vec<u64> = []
+    for i in 0..scan.items.len() {
+        if !picked.contains(scan.items[i].path) { continue }
+        let up = scan.items[i].dir.clone()
+        let nested = false
+        while up.len() > 1 && up.len() >= scan.root.len() { if picked.contains(up) { nested = true; break }; up = parent_of(up) }
+        if !nested { out.push(i) }
+    }
+    out
+}
+
+/// Gives every item except Git checkouts its verdict. Nothing is safe unless it could be removed
+/// as it stands and every checkout inside it is safe too.
+pub fn judge_all(mut scan: Scan, home: str) {
+    for it in mut scan.items { if !(it.kind is .Checkout) { it.call = judge_item(it) } }
+    let doubts: Vec<(u64, str)> = []
+    for i in 0..scan.items.len() {
+        let it = scan.items[i]
+        if !(it.call is .Some(c) && c.verdict is .Safe) { continue }
+        match plan_item(it, scan, home) {
+            .Blocked { why } => doubts.push((i, why.clone())),
+            .Ready { target } => if target is .Folder { safe, .. } && !safe { doubts.push((i, "a Git checkout inside it needs a look")) },
+        }
+    }
+    for d in doubts { scan.items[d.0].call = .Some(Call { verdict: .Check, why: [d.1.clone()] }) }
+}
+
+/// The verdict for anything except a Git checkout, which needs Git's help.
+priv fn judge_item(it: Item) -> Option<Call> {
+    let quiet = it.fresh[2] == 0
+    match it.kind {
+        .Rebuilt | .Cache => .Some(if quiet { Call { verdict: .Safe, why: ["${kind_note(it.kind)}; unchanged for 30 days"] } } else { Call { verdict: .Check, why: [kind_note(it.kind)] } }),
+        .Temporary => .Some(if it.fresh[0] > 0 { Call { verdict: .Keep, why: ["temporary files, still changing"] } } else { Call { verdict: .Check, why: ["temporary files, unchanged for a day"] } }),
+        _ => .None,
+    }
+}
+
+/// Every Git checkout in a scan, including those inside others.
+pub fn checkouts(scan: Scan) -> Vec<str> { [it.path.clone() for it in scan.items if it.kind is .Checkout] }
+
+/// A repository's web address and its SSH address name the same thing.
+pub fn same_origin(url: str) -> str {
+    let s = url.trim().clone()
+    if s.ends_with(".git") { s = s[0..s.len() - 4].clone() }
+    if place_of(s, "://") is .Some(i) { s = s[i + 3..].clone() }
+    if place_of(s, "@") is .Some(i) { s = s[i + 1..].clone() }
+    s.replace(":", "/")
+}
+
+/// The address of `origin` in a Git config file, or empty.
+pub fn parse_origin(config: str) -> str {
+    let here = false
+    for line in config.lines() {
+        let l = line.trim()
+        if l.starts_with("[") { here = l == "[remote \"origin\"]"; continue }
+        if here && l.starts_with("url") { if place_of(l, "=") is .Some(i) { return l[i + 1..].trim().clone() } }
+    }
+    ""
+}

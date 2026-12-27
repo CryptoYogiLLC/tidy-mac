@@ -1,0 +1,184 @@
+/// What may be cleaned up, and exactly how. Pure rules: `remove.blood` is the only file that acts.
+namespace tidy
+
+pub enum Target {
+    /// The folder goes to the Trash. When it is `missing`, only Git's record of it is cleared.
+    Tree { repo: str, path: str, missing: bool, safe: bool, detached: str },
+    Twig { repo: str, name: str, head: str },
+    Box { context: str, id: str, name: str, stuck: bool },
+    /// Any other folder or large file. It only ever goes to the Trash.
+    Folder {
+        path: str, folder: bool, safe: bool,
+        /// What the scan saw, and when, so a later change is noticed.
+        at: u64, files: u64, bytes: u64,
+        /// The Git checkouts inside, each with its verdict.
+        checkouts: Vec<(str, Call)>,
+        /// Other copies of the same repositories, outside this folder.
+        twins: Vec<str>,
+    },
+    NpmCache,
+    PnpmStore,
+}
+
+pub struct Command { pub program: str, pub args: Vec<str> }
+
+/// Whether an item can be cleaned up, or why not.
+pub enum Plan { Ready { target: Target }, Blocked { why: str } }
+
+priv fn blocked(why: str) -> Plan { Plan.Blocked { why: why.clone() } }
+
+/// The commands for `t`, in order. The review page shows these and the cleanup runs these.
+/// None of them forces anything, except `branch -D`: plain `-d` also refuses squash-merged work,
+/// so the branch is compared with what was reviewed first, and its commit is logged.
+pub fn commands(t: Target) -> Vec<Command> {
+    match t {
+        .Tree { repo, path, missing, .. } => {
+            // Git's record stays when the folder goes to the Trash, so that putting it back is enough.
+            if !missing { [Command { program: "/usr/bin/trash", args: ["-s", path.clone()] }] }
+            else { [Command { program: "git", args: ["-C", repo.clone(), "worktree", "remove", path.clone()] }] }
+        },
+        .Twig { repo, name, .. } => [Command { program: "git", args: ["-C", repo.clone(), "branch", "-D", "--", name.clone()] }],
+        // By ID, because a new container can take over a name.
+        .Box { context, id, stuck, .. } => {
+            let out: Vec<Command> = []
+            if stuck { out.push(Command { program: "docker", args: ["--context", context.clone(), "stop", id.clone()] }) }
+            out.push(Command { program: "docker", args: ["--context", context.clone(), "rm", id.clone()] })
+            out
+        },
+        .Folder { path, .. } => [Command { program: "/usr/bin/trash", args: ["-s", path.clone()] }],
+        .NpmCache => [Command { program: "npm", args: ["cache", "clean", "--force"] }],
+        .PnpmStore => [Command { program: "pnpm", args: ["store", "prune"] }],
+    }
+}
+
+/// Whether a shell reads `a` as it stands.
+priv fn is_plain(a: str) -> bool {
+    let b: [u8] = a
+    for i in 0..b.len {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '/' || c == ':' || c == '@' || c == '+'
+        if !ok { return false }
+    }
+    a != ""
+}
+
+/// `c` as someone would type it.
+pub fn spelled(c: Command) -> str {
+    let out = c.program.clone()
+    for a in c.args {
+        out.push(" ")
+        out.push(if is_plain(a) { a.clone() } else { quote(a) })
+    }
+    out
+}
+
+/// What cannot be undone, in plain words.
+pub fn consequence(t: Target) -> str {
+    match t {
+        .Tree { missing, .. } => if missing { "only Git's record of a folder that is already gone" }
+            else { "moves to the Trash; the branch and Git's record of the folder stay" },
+        .Twig { .. } => "branch name deleted; the log keeps the command to bring it back",
+        .Box { .. } => "container deleted for good, with any files changed inside it; volumes stay",
+        .Folder { .. } => "moves to the Trash; the space comes back when you empty it",
+        .NpmCache => "downloads again when needed",
+        .PnpmStore => "removes only packages no project uses",
+    }
+}
+
+/// How to get it back, for the log.
+pub fn undo(t: Target) -> str {
+    match t {
+        .Tree { missing, path, repo, detached, .. } => {
+            let again = if detached == "" { "check the branch out again" } else { "git -C ${quote(repo)} worktree add --detach ${quote(path)} $detached" }
+            if !missing { "drag ${path} back from the Trash" } else { again }
+        },
+        .Twig { repo, name, head } => "git -C ${quote(repo)} branch ${quote(name)} $head",
+        .Box { .. } => "start it again from its Compose project",
+        .Folder { path, .. } => "drag ${path} back from the Trash",
+        .NpmCache | .PnpmStore => "not needed",
+    }
+}
+
+const ODD: str = "its name has characters that could hide a process using it; rename it first"
+
+pub fn plan_tree(w: Worktree, known: bool) -> Plan {
+    if !known { return blocked("could not see what is running") }
+    if w.is_main || w.call.verdict is .Keep { return blocked(std.text.join(w.call.why, "; ")) }
+    if is_odd(w.path) { return blocked(ODD) }
+    if w.stopped > 0 { return blocked("remove its stopped containers first") }
+    let safe = w.call.verdict is .Safe
+    if !safe && w.branch == "" && !(w.unpushed is .Some(0)) && !(w.merged is .Ancestor) && !(w.merged is .Content) {
+        return blocked("its commits are on no branch and no remote, so they would be lost")
+    }
+    if !safe && !w.missing && w.changed is .None { return blocked("could not read its status") }
+    Plan.Ready { target: Target.Tree { repo: w.repo.clone(), path: w.path.clone(), missing: w.missing, safe, detached: if w.branch == "" { w.head.clone() } else { "" } } }
+}
+
+pub fn plan_branch(b: Branch) -> Plan {
+    if b.call.verdict is .Keep { return blocked(std.text.join(b.call.why, "; ")) }
+    if !(b.call.verdict is .Safe) && !(b.unpushed is .Some(0)) { return blocked("has commits that exist nowhere else; push them first") }
+    if b.head == "" { return blocked("could not read its commit") }
+    Plan.Ready { target: Target.Twig { repo: b.repo.clone(), name: b.name.clone(), head: b.head.clone() } }
+}
+
+pub fn plan_container(c: Container) -> Plan {
+    let stuck = c.state == "restarting"
+    if !(stuck || c.is_stopped()) { return blocked("it is ${c.state}; stop it first") }
+    if c.id == "" { return blocked("could not read its ID") }
+    Plan.Ready { target: Target.Box { context: c.context.clone(), id: c.id.clone(), name: c.name.clone(), stuck } }
+}
+
+pub fn plan_place(path: str, home: str) -> Plan {
+    if path == std.path.join(home, ".npm") { return Plan.Ready { target: Target.NpmCache } }
+    if path == std.path.join(home, "Library/pnpm") { return Plan.Ready { target: Target.PnpmStore } }
+    if path.starts_with("Docker ") { return blocked("Docker's own prune commands do this; check volumes first, because pruning them is permanent") }
+    blocked("no safe automatic way to clear this one")
+}
+
+/// Takes a lower-case name.
+priv fn main_folder(name: str) -> bool {
+    match name { "applications" | "desktop" | "documents" | "downloads" | "library" | "movies" | "music" | "pictures" | "public" | "sites" => true, _ => false }
+}
+
+/// Why a path must not be removed whatever is in it, or empty.
+pub fn protected(path: str, home: str) -> str {
+    if is_odd(path) { return ODD }
+    let kind = kind_of(path, false)
+    if kind is .Machine { return "a virtual disk that may hold databases; remove it with the app that made it" }
+    if is_within(path, "/private/tmp") && path.len() > "/private/tmp".len() { return "" }
+    if home == "" || !is_within(path, home) || path.len() == home.len() { return "outside your home folder, so it belongs to macOS or to every user" }
+    // macOS treats `~/library` and `~/Library` as the same folder.
+    let parts = std.text.lower(path[home.len() + 1..]).split("/")
+    if parts.len() == 1 && main_folder(parts[0]) { return "one of your main folders; open it and choose something inside" }
+    if kind is .Cache && parts.len() > 1 { return "" }
+    if parts[0].starts_with(".") { return "belongs to an app; remove it with that app" }
+    if parts[0] == "library" && !path.contains("/DerivedData/") { return "belongs to an app; remove it with that app" }
+    ""
+}
+
+pub fn plan_item(it: Item, scan: Scan, home: str) -> Plan {
+    let why = protected(it.path, home)
+    if why != "" { return blocked(why) }
+    if it.call is .Some(c) && c.verdict is .Keep { return blocked(std.text.join(c.why, "; ")) }
+    if scan.stopped { return blocked("the scan was stopped early, so not everything in it was seen; scan again") }
+    for d in scan.denied { if is_within(d, it.path) { return blocked("macOS did not let tidy look inside ${base_name(d)}") } }
+    let inner: Vec<(str, Call)> = []
+    let origins: Set<str> = Set.new()
+    let safe = it.call is .Some(c) && c.verdict is .Safe
+    for x in scan.items {
+        if !is_within(x.path, it.path) { continue }
+        let name = if x.path == it.path { "it" } else { base_name(x.path) }
+        if x.kind is .Machine { return blocked("$name is a virtual disk that may hold databases") }
+        if !(x.kind is .Checkout) { continue }
+        let .Some(w) = x.tree else { return blocked("$name has not been checked with Git yet") }
+        let .Some(call) = x.call else { return blocked("$name has not been checked with Git yet") }
+        if x.lonely { return blocked("$name may hold commits or stashes that exist nowhere else; push them first") }
+        if call.verdict is .Keep { return blocked("$name is in use: ${std.text.join(call.why, "; ")}") }
+        if !(call.verdict is .Safe) { safe = false }
+        if x.origin != "" { let _ = origins.insert(same_origin(x.origin)) }
+        inner.push((x.path.clone(), judge_alone(Look { path: x.path.clone(), tree: w.clone(), origin: x.origin.clone() })))
+    }
+    if it.tree is .Some(w) && !w.is_main { return plan_tree(w, true) }
+    let twins = [x.path.clone() for x in scan.items if x.origin != "" && !is_within(x.path, it.path) && origins.contains(same_origin(x.origin))]
+    Plan.Ready { target: Target.Folder { path: it.path.clone(), folder: it.folder, safe, at: scan.at, files: it.files, bytes: it.bytes, checkouts: inner, twins } }
+}

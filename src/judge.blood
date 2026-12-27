@@ -1,0 +1,89 @@
+/// The rules that turn facts into advice. They fail closed: a fact that could not be determined
+/// is a reason to check, never a reason to delete.
+namespace tidy
+
+/// A worktree touched within this many days is in use.
+pub const ACTIVE_DAYS: u64 = 3
+
+priv fn plural(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
+
+/// The first few names, and how many more there are.
+pub fn some_of(names: Vec<str>) -> str {
+    let first = std.text.join([names[i].clone() for i in 0..std.num.min(names.len(), 3)], ", ")
+    if names.len() > 3 { "$first and ${names.len() - 3} more" } else { first }
+}
+
+/// Reasons the commits themselves need a look. Empty means nothing would be lost.
+priv fn commit_risks(unpushed: Option<u64>, merged: Merged) -> Vec<str> {
+    match merged {
+        .Ancestor | .Content => [],
+        .No | .Unknown => match unpushed {
+            .Some(n) => if n == 0 { [] } else { ["${plural(n, "commit")} not on any remote"] },
+            .None => ["could not compare with the remote"],
+        },
+    }
+}
+
+priv fn safe_reason(merged: Merged) -> str {
+    match merged {
+        .Ancestor => "already merged",
+        .Content => "changes already in the default branch (squash-merged)",
+        .No | .Unknown => "every commit is on the remote",
+    }
+}
+
+pub fn judge_worktree(w: Worktree) -> Call {
+    if w.is_main { return Call { verdict: .Keep, why: ["the repository's main folder"] } }
+    if w.locked { return Call { verdict: .Keep, why: ["locked in Git"] } }
+
+    let using: Vec<str> = []
+    if w.processes.len() > 0 { using.push("in use by ${some_of(w.processes)}") }
+    if w.running > 0 { using.push("${plural(w.running, "running container")}") }
+    if w.idle_days is .Some(d) && d < ACTIVE_DAYS { using.push("active in the last $ACTIVE_DAYS days") }
+    if using.len() > 0 { return Call { verdict: .Keep, why: using } }
+
+    let risks: Vec<str> = []
+    if !w.missing {
+        match w.changed {
+            .Some(n) => if n > 0 { risks.push("${plural(n, "uncommitted file")}") },
+            .None => risks.push("could not read its status"),
+        }
+        if w.hidden > 0 { risks.push("${plural(w.hidden, "file")} marked so that Git does not report changes to them") }
+        if w.nested > 0 { risks.push("holds ${w.nested} other Git ${if w.nested == 1 { "repository" } else { "repositories" }}") }
+        if w.submodules > 0 { risks.push("has ${plural(w.submodules, "submodule")}, which tidy does not look inside") }
+        if w.secrets.len() > 0 { risks.push("holds local settings: ${std.text.join(w.secrets, ", ")}") }
+        if w.extras.len() > 0 {
+            risks.push("${plural(w.extras.len(), "ignored item")} that no build makes again: ${some_of(w.extras)}")
+        }
+        if w.idle_days is .None { risks.push("last activity unknown") }
+    } else { risks.push("its folder is not there; leave it if you may put it back from the Trash or connect its disk") }
+    for r in commit_risks(w.unpushed, w.merged) { risks.push(r.clone()) }
+    if w.stopped > 0 { risks.push("${plural(w.stopped, "stopped container")} started from here") }
+    if risks.len() > 0 { return Call { verdict: .Check, why: risks } }
+
+    Call { verdict: .Safe, why: [safe_reason(w.merged)] }
+}
+
+pub fn judge_branch(b: Branch) -> Call {
+    if b.is_default { return Call { verdict: .Keep, why: ["default branch"] } }
+    if b.checked_out { return Call { verdict: .Keep, why: ["checked out in a worktree"] } }
+    match b.merged {
+        .Ancestor | .Content => Call { verdict: .Safe, why: [safe_reason(b.merged)] },
+        .No | .Unknown => {
+            let risks = commit_risks(b.unpushed, b.merged)
+            if risks.len() == 0 { risks.push("pushed but not merged") }
+            Call { verdict: .Check, why: risks }
+        },
+    }
+}
+
+pub fn judge_container(c: Container) -> Call {
+    let gone = c.dir != "" && !c.dir_exists
+    let why: Vec<str> = []
+    if c.state == "restarting" { why.push("stuck restarting") }
+    if gone { why.push("started from a folder that no longer exists") }
+    // Containers never earn `Safe`: their volumes may hold the only copy of a database.
+    if why.len() > 0 { return Call { verdict: .Check, why } }
+    if c.state == "running" { return Call { verdict: .Keep, why: ["running"] } }
+    Call { verdict: .Check, why: [c.state.clone()] }
+}

@@ -1,0 +1,167 @@
+namespace tidy
+
+const NOW: u64 = 100_000_000
+const MB: u64 = 1_048_576
+
+priv fn item(path: str, bytes: u64) -> Item { Item { path: path.clone(), dir: parent_of(path), bytes } }
+
+/// A small made-up disk: `/h/big` holds two folders, and `/h/shut` cannot be opened.
+priv layer Paper: Probe {
+    fn ask(program: str, args: Vec<str>) -> str fails { Refused } { fail .Failed("$program ${args.len()}") }
+    fn home() -> str { "/h" }
+    fn exists(path: str) -> bool { path != "" }
+    fn gone(path: str) -> bool { path == "" }
+    fn real(path: str) -> Option<str> { .Some(path.clone()) }
+    fn settings(path: str) -> Vec<str> { if path == "" { [""] } else { [] } }
+    fn folders(path: str) -> Vec<str> { if path == "" { [""] } else { [] } }
+    fn text(path: str) -> Option<str> { if path == "" { .Some("") } else { .None } }
+    fn notes(path: str, skip: Vec<str>) -> Vec<str> { if skip.contains(path) { [""] } else { [] } }
+    fn measure(path: str, skip: Vec<str>) -> Option<Usage> { if skip.contains(path) { .Some(Usage {}) } else { .None } }
+    fn peek(path: str, skip: Vec<str>, now: u64) -> Option<Listing> {
+        let subs: Vec<str> = match path { "/h" => ["/h/big", "/h/shut", "/h/left"], "/h/big" => ["/h/big/a", "/h/big/b"], "/h/shut" => return .None, _ => [] }
+        let bytes = match path { "/h/big/a" => 30 * MB, "/h/big/b" => 40 * MB, _ => now - now }
+        .Some(Listing { sum: Sum { bytes, files: 1 }, subs: [s.clone() for s in subs if !skip.contains(s)] })
+    }
+    fn dig(path: str, skip: Vec<str>, now: u64) -> Option<Dig> { if skip.contains(path) && now == 0 { .Some(Dig { sum: Sum {}, items: [], denied: [] }) } else { .None } }
+    fn born(path: str) -> u64 { if path == "/h/big/b" { NOW - 3600 } else { 1 } }
+    fn now() -> u64 { NOW }
+    fn adds_nothing(repo: str, common: str, into: str, head: str) -> Option<bool> { if repo == common && into == head { .Some(true) } else { .None } }
+}
+
+test "sizes add up through folders, and one that will not open is reported" {
+    let inbox = std.sync.Channel.unbounded<Msg>()
+    defer std.sync.Channel.release(inbox)
+    let stop = std.sync.Channel.unbounded<bool>()
+    defer std.sync.Channel.release(stop)
+    provide { std.tasks.PoolTasks, Paper, Bell.Silent } {
+        let s = survey("/h", ["/h/left"], inbox, stop)
+        assert s.denied == ["/h/shut"]
+        let top = [it.clone() for it in s.items if it.path == "/h"]
+        assert top.len() == 1 && top[0].bytes == 70 * MB && top[0].files == 4
+        // Only the folder made an hour ago is new, whatever the dates on its files say.
+        assert top[0].fresh == [40 * MB, 40 * MB, 40 * MB]
+        assert inside(s, "/h/big").len() == 2
+        let new = culprits(s, .Day)
+        assert new.len() == 1 && s.items[new[0]].path == "/h/big/b"
+    }
+}
+
+test "the next scan shows what grew" {
+    let first = Scan { root: "/h", at: 10, items: [item("/h", 50 * MB), item("/h/a", 50 * MB)] }
+    let next = Scan { root: "/h", at: 90, items: [item("/h", 190 * MB), item("/h/a", 90 * MB), item("/h/b", 100 * MB)] }
+    compare(mut next, record(first))
+    assert next.before == 10
+    assert [measure_of(it, .Grown) / MB for it in next.items] == [140, 40, 100]
+    let damaged = Scan { root: "/h", items: [item("/h", 1)] }
+    compare(mut damaged, "not a scan")
+    assert damaged.before == 0 && damaged.items[0].was is .None
+}
+
+test "main folders, app data and virtual disks are never offered" {
+    let no: Vec<str> = ["/", "/h", "/usr/lib", "/Applications/X.app", "/h/Documents", "/h/Library", "/h/Library/Mail/x", "/h/.ssh", "/h/.ssh/keys", "/h/.colima/_lima/_disks/colima", "/private/tmp", "/hh/x", "/h/library/Mail", "/H", "/h/.cache/vm.qcow2", "/h/VMs/old.VMDK", "/h/a\nb"]
+    for p in no { assert protected(p, "/h") != "" }
+    let yes: Vec<str> = ["/h/old-clone", "/h/Movies/film", "/h/Library/Caches/thing", "/h/.cache/uv", "/private/tmp/x", "/h/Library/Developer/Xcode/DerivedData/App-x"]
+    for p in yes { assert protected(p, "/h") == "" }
+}
+
+test "a folder is blocked while a checkout inside it holds work found nowhere else" {
+    let repo = Item { kind: .Checkout, tree: .Some(Worktree { is_main: true }), ..item("/h/x/repo", 30 * MB) }
+    let s = Scan { root: "/h", items: [item("/h/x", 40 * MB), repo.clone()] }
+    assert plan_item(s.items[0], s, "/h") is .Blocked { .. }
+    s.items[1].call = .Some(Call { verdict: .Safe, why: [] })
+    assert plan_item(s.items[0], s, "/h") is .Ready { target: .Folder { .. } }
+    s.items[1].lonely = true
+    assert plan_item(s.items[0], s, "/h") is .Blocked { .. }
+}
+
+test "folders only ever go to the Trash" {
+    let c = commands(Target.Folder { path: "/h/x y", folder: true, safe: false, at: 0, files: 0, bytes: 0, checkouts: [], twins: [] })
+    assert c.len() == 1 && c[0].program == "/usr/bin/trash" && c[0].args == ["-s", "/h/x y"] && is_cleanup(c[0])
+}
+
+priv fn clone_at(path: str) -> Look {
+    Look { path: path.clone(), origin: "git@example.com:me/app.git", tree: Worktree { path: path.clone(), is_main: true, changed: .Some(0), unpushed: .Some(0), merged: .No, idle_days: .Some(30) } }
+}
+
+test "a spare clone is safe only when nothing would be lost" {
+    let l = clone_at("/h/copy")
+    assert judge_checkout(l, 1).verdict is .Safe
+    assert judge_checkout(l, 0).verdict is .Check
+    assert judge_checkout(Look { others: 2, ..l.clone() }, 1).verdict is .Keep
+    assert judge_checkout(Look { lonely: true, ..l.clone() }, 1).verdict is .Check
+    assert judge_checkout(Look { origin: "/h/main", ..l.clone() }, 1).verdict is .Check
+    let busy = l.clone()
+    busy.tree.processes = ["node 4"]
+    assert judge_checkout(busy, 1).verdict is .Keep
+}
+
+test "the same repository is recognised by either kind of address" {
+    assert same_origin("git@example.com:me/app.git") == same_origin("https://example.com/me/app")
+    assert parse_origin("[remote \"up\"]\n\turl = a\n[remote \"origin\"]\n\turl = https://x/y.git\n") == "https://x/y.git"
+    assert parse_origin("[core]\n") == ""
+}
+
+test "typed folders are made whole" {
+    assert clean_path(" ~/Movies/ ", "/h") == "/h/Movies" && clean_path("/", "/h") == "/" && clean_path("/tmp/x", "/h") == "/private/tmp/x"
+    assert clean_path("Movies", "/h") == "" && clean_path("", "/h") == ""
+}
+
+test "opening, going up and removing work on the scan alone" {
+    let s = Screen { home: "/h", root: "/h" }
+    let _ = s.update(Msg.Go { page: .Folders })
+    s.rebuild()
+    assert s.wanted.len() == 0 && s.lines[0].name == "Home folder"
+    let _ = s.update(Msg.Open { row: 0 })
+    assert s.wanted.len() == 1 && s.wanted[0] is .Scan { root: "/h" }
+    let _ = s.update(Msg.Scanned { scan: Scan { root: "/h", items: [item("/h", 90 * MB), item("/h/x", 60 * MB), item("/h/x/y", 50 * MB)] } })
+    let _ = s.update(Msg.ScanDone)
+    s.rebuild()
+    let _ = s.update(Msg.Pick { row: 0 })
+    assert s.here == "/h"
+    let _ = s.update(Msg.Pick { row: 0 })
+    s.rebuild()
+    assert s.here == "/h/x" && s.lines[0].key == "/h/x/y"
+    s.drop_item("/h/x/y")
+    let _ = s.update(Msg.Up)
+    assert s.here == "/h" && s.lines[0].key == "/h/x" && s.lines[0].bytes == 10 * MB
+    let _ = s.update(Msg.Up)
+    assert s.here == "/h"
+}
+
+test "a folder is blocked when part of it was not seen, or holds a virtual disk" {
+    let s = Scan { root: "/h", items: [item("/h/x", 40 * MB), item("/h/x/y.vdi", 30 * MB)] }
+    assert plan_item(s.items[0], s, "/h") is .Ready { .. }
+    s.denied = ["/h/x/shut"]
+    assert plan_item(s.items[0], s, "/h") is .Blocked { .. }
+    s.denied = []
+    s.stopped = true
+    assert plan_item(s.items[0], s, "/h") is .Blocked { .. }
+    s.stopped = false
+    s.items[1].kind = kind_of(s.items[1].path, false)
+    assert plan_item(s.items[0], s, "/h") is .Blocked { .. }
+}
+
+test "a cache is not safe while it holds a checkout that is not" {
+    let cache = Item { kind: .Cache, ..item("/h/.cache/x", 40 * MB) }
+    let repo = Item { kind: .Checkout, ..item("/h/.cache/x/repo", MB) }
+    let s = Scan { root: "/h", items: [cache, repo] }
+    judge_all(mut s, "/h")
+    assert s.items[0].call is .Some(c) && c.verdict is .Check
+    s.items[1].tree = .Some(Worktree { is_main: true })
+    s.items[1].call = .Some(Call { verdict: .Safe, why: [] })
+    judge_all(mut s, "/h")
+    assert s.items[0].call is .Some(d) && d.verdict is .Safe
+    // Too small to be worth a line of its own.
+    assert inside(s, "/h/.cache/x").len() == 0
+}
+
+test "one copy of a repository is always kept" {
+    let out: Vec<(Look, Call)> = [(clone_at("/h/a"), Call { verdict: .Safe, why: [] }), (clone_at("/h/b"), Call { verdict: .Safe, why: [] }), (clone_at("/h/c"), Call { verdict: .Safe, why: [] })]
+    out[1].0.tree.idle_days = .Some(5)
+    spare_one(mut out)
+    assert [x.1.verdict is .Safe for x in out] == [true, false, true]
+    out[1].1 = Call { verdict: .Keep, why: [] }
+    out[0].1 = Call { verdict: .Safe, why: [] }
+    spare_one(mut out)
+    assert out[0].1.verdict is .Safe && out[2].1.verdict is .Safe
+}

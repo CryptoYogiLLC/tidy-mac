@@ -1,0 +1,979 @@
+/// The interactive screen. It opens at once with a menu, and starts work only when asked.
+/// Cleaning up always goes
+/// through a review page that lists the exact commands and needs `y`.
+namespace tidy
+
+pub const PAGES: [Page; 7] = [Page.Folders, Page.Worktrees, Page.Branches, Page.Containers, Page.Processes, Page.Space, Page.Search]
+
+pub fn page_index(p: Page) -> u64 {
+    match p { .Home => 0, .Folders => 1, .Worktrees => 2, .Branches => 3, .Containers => 4, .Processes => 5, .Space => 6, .Search => 7 }
+}
+
+pub fn page_name(p: Page) -> str {
+    match p {
+        .Home => "Home", .Folders => "Folder sizes", .Worktrees => "Worktrees", .Branches => "Branches", .Containers => "Containers",
+        .Processes => "Processes", .Space => "Caches and disks", .Search => "Search notes",
+    }
+}
+
+priv fn short_name(p: Page) -> str {
+    match p { .Folders => "Disk", .Worktrees => "Trees", .Containers => "Docker", .Processes => "Procs", .Space => "Caches", .Search => "Search", _ => page_name(p) }
+}
+
+pub fn page_hint(p: Page) -> str {
+    match p {
+        .Home => "",
+        .Folders => "Scan any folder or the whole disk: what is big, what is new, what is left over",
+        .Worktrees => "Which working copies are in use, and which are safe to remove",
+        .Branches => "Which branches are merged, unmerged or never pushed",
+        .Containers => "Docker containers: running, stuck, or left over",
+        .Processes => "What is running inside your projects, by memory",
+        .Space => "Caches, virtual disks and agent history",
+        .Search => "Claude, Codex, Serena and Obsidian notes (Apple Notes left out)",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum State { Idle, Running, Done }
+
+/// How far one page's work has got.
+@derive(Copy)
+pub struct Progress { pub state: State = State.Idle, pub seen: u64 = 0, pub total: u64 = 0 }
+
+pub struct Line { pub key: str, pub verdict: Option<Verdict>, pub name: str, pub size: str, pub bytes: u64 = 0, pub note: str, pub detail: Vec<str>, pub plan: Plan }
+
+/// One item on the review page, and how its cleanup went.
+pub struct Chore { pub key: str, pub name: str, pub bytes: u64, pub target: Target, pub state: State = State.Idle, pub failed: str = "" }
+
+/// Where a cleanup stands. `Reviewing` changes nothing until confirmed.
+@derive(Copy, Eq)
+pub enum Cleanup { Off, Reviewing, Working, Stopping, Over }
+
+pub struct Screen {
+    pub home: str,
+    pub root: str,
+    pub map: Workspace = Workspace {},
+    pub page: Page = Page.Home,
+    pub menu: u64 = 0,
+    pub progress: [Progress; 8] = [Progress {}; 8],
+    pub measuring: Progress = Progress {},
+    pub mac: Mac = Mac {},
+    /// Measure the worktrees as soon as they are listed.
+    pub surveying: bool = false,
+    pub scan: Option<Scan> = .None,
+    /// What a running scan has added up so far.
+    pub walked: Sum = Sum {},
+    /// The scanned folder being shown.
+    pub here: str = "",
+    pub lens: Lens = Lens.Inside,
+    /// The folder path being typed, and whether the box for it is open.
+    pub place: tui.TextInputState = tui.TextInputState.single_line(),
+    pub typing: bool = false,
+    /// The row last clicked: a second click opens it.
+    pub clicked: str = "",
+    /// Show one verdict only, or everything.
+    pub only: Option<Verdict> = .None,
+    pub query: tui.TextInputState = tui.TextInputState.single_line(),
+    pub serial: u64 = 0,
+    pub asked: str = "",
+    pub found: Option<Found> = .None,
+    pub table: tui.kit.TableState = tui.kit.TableState {},
+    pub lines: Vec<Line> = [],
+    pub rows: u64 = 10,
+    /// Facts changed since `lines` was built.
+    pub stale: bool = false,
+    /// Work the screen wants done; the caller hands it to the workers.
+    pub wanted: Vec<Job> = [],
+    pub drawn: bool = false,
+    /// Keys of ticked items on this page.
+    pub ticked: Set<str> = Set.new(),
+    pub cleanup: Cleanup = Cleanup.Off,
+    pub chores: Vec<Chore> = [],
+    pub chores_from: u64 = 0,
+    /// A short reply to the last key press, such as why an item cannot be ticked.
+    pub hint: str = "",
+}
+
+priv fn worktree_line(w: Worktree, home: str, known: bool) -> Line {
+    let detail: Vec<str> = ["Branch: ${if w.branch == "" { "none (detached)" } else { w.branch.clone() }}"]
+    if w.idle_days is .Some(d) { detail.push("Last commit or checkout: $d days ago") }
+    if w.processes.len() > 0 { detail.push("Processes: ${std.text.join(w.processes, ", ")}") }
+    let size = if w.usage is .Some(u) { human(u.own) } else { "" }
+    let bytes: u64 = if w.usage is .Some(u) { u.own } else { 0 }
+    Line { key: w.path.clone(), verdict: .Some(w.call.verdict), name: short(w.path, home), size, bytes, note: std.text.join(w.call.why, "; "), detail, plan: plan_tree(w, known) }
+}
+
+priv fn all_lines(s: Screen) -> Vec<Line> {
+    match s.page {
+        .Home => [],
+        .Folders => folder_lines(s),
+        .Worktrees => [worktree_line(w, s.home, s.map.processes_known) for w in s.map.worktrees],
+        .Branches => [Line {
+            key: "${b.repo}\n${b.name}", verdict: .Some(b.call.verdict), name: b.name.clone(), size: if b.idle_days is .Some(d) { "${d}d old" } else { "" },
+            note: std.text.join(b.call.why, "; "), detail: ["Repository: ${short(b.repo, s.home)}"], plan: plan_branch(b),
+        } for b in s.map.branches],
+        .Containers => [Line {
+            key: "${c.context}\n${c.name}", verdict: .Some(c.call.verdict), name: c.name.clone(), size: c.state.clone(), note: std.text.join(c.call.why, "; "),
+            detail: ["Image: ${c.image}", "Started from: ${if c.dir == "" { "not a Compose project" } else { short(c.dir, s.home) }}"], plan: plan_container(c),
+        } for c in s.map.containers],
+        .Processes => [Line {
+            key: "${p.pid}", verdict: .None, name: p.name.clone(), size: human(p.memory), bytes: p.memory, note: short(p.cwd, s.home),
+            detail: ["Process ${p.pid}, started by ${p.parent}", "Running for ${p.age_secs / 3600} hours"], plan: Plan.Blocked { why: "tidy does not stop programs" },
+        } for p in s.map.processes if is_within(p.cwd, s.root)],
+        .Space => [Line {
+            key: p.path.clone(), verdict: .None, name: short(p.path, s.home), size: human(p.usage.own), bytes: p.usage.own, note: p.note.clone(), detail: [], plan: plan_place(p.path, s.home),
+        } for p in s.map.places],
+        .Search => if s.found is .Some(f) { [Line {
+            key: h.path.clone(), verdict: .None, name: h.title.clone(), size: h.source.clone(), note: h.excerpt.clone(), detail: [short(h.path, s.home)], plan: Plan.Blocked { why: "notes are only for reading" },
+        } for h in f.hits] } else { [] },
+    }
+}
+
+/// Places offered before anything is scanned. Any other folder can be typed or picked.
+priv fn scan_places(home: str) -> Vec<(str, str, str)> {
+    [(home.clone(), "Home folder", "your files, projects, caches and app data"),
+     ("/", "Whole disk", "everything macOS lets you read; can take a few minutes"),
+     ("/Applications", "Applications", "installed apps"),
+     ("/private/tmp", "Temporary files", "left by command-line tools; macOS clears some at restart"),
+     ("/private/var/folders", "App temporary files", "kept by macOS for each app")]
+}
+
+priv fn item_line(it: Item, scan: Scan, home: str, lens: Lens) -> Line {
+    let mine = measure_of(it, lens)
+    let notes: Vec<str> = []
+    if it.call is .Some(c) { notes.push(std.text.join(c.why, "; ")) } else if it.kind is .Checkout { notes.push(if scan.stopped { "Git checkout" } else { "Git checkout, being checked" }) } else if it.kind is .Machine { notes.push(kind_note(it.kind)) }
+    let detail: Vec<str> = ["${human(it.bytes)} in ${it.files} file${if it.files == 1 { "" } else { "s" }}"]
+    let recent = "New or changed: ${human(it.fresh[0])} in the last day, ${human(it.fresh[1])} in a week, ${human(it.fresh[2])} in a month"
+    detail.push(recent)
+    if it.was is .Some(n) && scan.before > 0 { detail.push(if n == 0 { "Not there at the last scan" } else { "${human(n)} at the last scan" }) }
+    if notes.len() == 0 && it.fresh[1] * 10 >= it.bytes * 9 && it.bytes > 0 { notes.push("new this week") }
+    let name = if lens is .Inside { base_name(it.path) } else { short(it.path, home) }
+    Line {
+        key: it.path.clone(), verdict: if it.call is .Some(c) { .Some(c.verdict) } else { .None }, name: if it.folder { "$name/" } else { name },
+        size: human(mine), bytes: mine, note: std.text.join(notes, "; "), detail, plan: plan_item(it, scan, home),
+    }
+}
+
+priv fn folder_lines(s: Screen) -> Vec<Line> {
+    let .Some(scan) = s.scan else {
+        if s.progress[page_index(.Folders)].state is .Running { return [] }
+        return [Line { key: p.0.clone(), verdict: .None, name: p.1.clone(), size: "", note: p.2.clone(), detail: ["Scans ${p.0}"], plan: Plan.Blocked { why: "" } } for p in scan_places(s.home)]
+    }
+    let picked = match s.lens { .Inside => inside(scan, s.here), .Leftovers => leftovers(scan, s.home), _ => culprits(scan, s.lens) }
+    let out = [item_line(scan.items[i], scan, s.home, s.lens) for i in picked]
+    out.sort_by { a, b => if a.bytes != b.bytes { b.bytes.cmp(a.bytes) } else { a.key.cmp(b.key) } }
+    out
+}
+
+pub const LENSES: [Lens; 6] = [Lens.Inside, .Day, .Week, .Month, .Grown, .Leftovers]
+
+pub fn lens_name(l: Lens) -> str {
+    match l { .Inside => "By size", .Day => "New today", .Week => "New this week", .Month => "New this month", .Grown => "Grown since last scan", .Leftovers => "Leftovers" }
+}
+
+/// Where the scan list is, and how it adds up.
+pub fn scan_words(s: Screen) -> str {
+    let .Some(scan) = s.scan else {
+        if s.progress[page_index(.Folders)].state is .Running { return "Scanning: ${human(s.walked.bytes)} in ${s.walked.files} files so far" }
+        return "Choose where to look, or give any other folder."
+    }
+    let total: u64 = 0
+    for it in scan.items { if it.path == s.here { total = it.bytes } }
+    let head = match s.lens {
+        .Inside => "${short(s.here, s.home)}: ${human(total)}. Items under ${human(KEEP_BYTES)} are counted but not listed",
+        .Day | .Week | .Month => "Where new and changed files are, in ${short(scan.root, s.home)}",
+        .Grown => if scan.before == 0 { "This was the first scan here. The next one will show what grew" } else { "Growth since the scan ${(scan.at - scan.before) / 3600} hours before this one" },
+        .Leftovers => "Caches, build output, old temporary files and unused Git checkouts",
+    }
+    let gaps = if scan.denied.len() > 0 { ". ${scan.denied.len()} folders could not be opened" } else { "" }
+    let dark = if s.lens is .Inside && s.here == "/" && unseen(scan, s.mac) is .Some(n) { ". Another ${human(n)} is in use where only macOS can look" } else { "" }
+    "$head$gaps$dark${if scan.stopped { ". Stopped early, so sizes are too small" } else { "" }}"
+}
+
+/// Space that a cleanup could free, from what has been looked at so far: safe worktrees, caches
+/// that can be cleared, and safe leftovers in the folder scan.
+pub fn recoverable(s: Screen) -> u64 {
+    let n: u64 = 0
+    for w in s.map.worktrees { if w.call.verdict is .Safe && w.usage is .Some(u) { n += u.own } }
+    // `pnpm store prune` frees only part of its folder, and nobody can say how much beforehand.
+    for p in s.map.places { if plan_place(p.path, s.home) is .Ready { target } && target is .NpmCache { n += p.usage.own } }
+    if s.scan is .Some(scan) {
+        for i in leftovers(scan, s.home) {
+            let it = scan.items[i]
+            let counted = false
+            for w in s.map.worktrees { if is_within(it.path, w.path) { counted = true } }
+            if it.path == std.path.join(s.home, ".npm") { counted = true }
+            if !counted && it.call is .Some(c) && c.verdict is .Safe { n += it.bytes }
+        }
+    }
+    n
+}
+
+pub fn has_looked(s: Screen) -> bool { s.measuring.state is .Done || s.scan is .Some(_) || s.progress[page_index(.Space)].state is .Done }
+
+/// A dashboard figure: a label, the number, a line under it, and how full its bar is.
+pub struct Tile { pub name: str, pub value: str, pub note: str, pub full: Option<f32> = .None }
+
+priv fn share(part: u64, whole: u64) -> f32 { if whole == 0 { 0.0 } else { part.to_f32() / whole.to_f32() } }
+
+pub fn tiles(s: Screen) -> Vec<Tile> {
+    let m = s.mac
+    let out: Vec<Tile> = []
+    if m.disk_total is .Some(t) {
+        out.push(Tile { name: "Disk", value: "${human(m.disk_free)} free", note: "${human(t - m.disk_free)} used of ${human(t)}", full: .Some(share(t - m.disk_free, t)) })
+    } else { out.push(Tile { name: "Disk", value: "...", note: "" }) }
+    if m.memory_total is .Some(t) {
+        let press = match m.pressure { .High => ", pressure high", .Critical => ", pressure critical", _ => "" }
+        out.push(Tile { name: "Memory", value: "${human(m.memory_used)} used", note: "of ${human(t)}, ${human(m.swap_used)} swapped$press", full: .Some(share(m.memory_used, t)) })
+    } else { out.push(Tile { name: "Memory", value: "...", note: "" }) }
+    let busy = s.surveying || s.measuring.state is .Running || s.progress[page_index(.Space)].state is .Running
+    out.push(Tile { name: "Can be freed", value: if has_looked(s) || busy { "up to ${human(recoverable(s))}" } else { "not checked" }, note: if busy { "still looking" } else if has_looked(s) { "marked safe so far" } else { "see Find space to free" } })
+    out.push(Tile { name: "Freed with tidy", value: human(m.freed), note: "not counting the Trash" })
+    out
+}
+
+/// The programs using most memory, on one line.
+pub fn top_apps(m: Mac) -> str {
+    if m.apps.len() == 0 { return "" }
+    "Most memory: ${std.text.join(["${m.apps[i].name} ${human(m.apps[i].memory)}" for i in 0..std.num.min(m.apps.len(), 5)], ", ")}"
+}
+
+priv fn rank(v: Option<Verdict>) -> u64 { match v { .Some(.Safe) => 0, .Some(.Check) => 1, .Some(.Keep) => 2, .None => 3 } }
+
+/// Rebuilds the list, keeping the same item selected while results are still arriving.
+pub fn Screen.rebuild(mut s: Screen) {
+    s.stale = false
+    let chosen = if s.lines.get_view(s.table.selected) is .Some(l) { l.key.clone() } else { "" }
+    if s.page is .Worktrees { link(mut s.map) }
+    let all = all_lines(s)
+    s.lines = []
+    for l in move all { if s.only is .None || l.verdict == s.only { s.lines.push(move l) } }
+    // Search results arrive best first; everything else reads best with safe items first, then biggest, then by name.
+    if !(s.page is .Search) && !(s.page is .Folders) {
+        s.lines.sort_by { a, b => if rank(a.verdict) != rank(b.verdict) { rank(a.verdict).cmp(rank(b.verdict)) } else if a.bytes != b.bytes { b.bytes.cmp(a.bytes) } else { a.key.cmp(b.key) } }
+    }
+    let at: u64 = 0
+    if s.table.selected > 0 { for i in 0..s.lines.len() { if s.lines[i].key == chosen { at = i; break } } }
+    s.table.select(at, s.lines.len(), s.rows)
+}
+
+priv fn Screen.start(mut s: Screen, page: Page) {
+    if page is .Home || page is .Search || page is .Folders { return }
+    let i = page_index(page)
+    if s.progress[i].state is .Running { return }
+    s.progress[i] = Progress { state: .Running }
+    match page {
+        .Worktrees => s.map.worktrees = [],
+        .Branches => s.map.branches = [],
+        .Space => s.map.places = [],
+        _ => {},
+    }
+    s.map.problems = []
+    if s.page == page { s.ticked = Set.new() }
+    s.wanted.push(Job.Load { page })
+}
+
+priv fn Screen.go(mut s: Screen, page: Page) {
+    s.page = page
+    // Everything shows at first, so nothing is hidden without being asked.
+    s.only = .None
+    s.ticked = Set.new()
+    s.hint = ""
+    for i in 0..PAGES.len() { if PAGES[i] == page { s.menu = i } }
+    s.table = tui.kit.TableState {}
+    s.lines = []
+    s.stale = true
+    if s.progress[page_index(page)].state is .Idle { s.start(page) }
+}
+
+priv fn Screen.measure(mut s: Screen) {
+    let ready = s.progress[page_index(.Worktrees)].state is .Done && !(s.measuring.state is .Running)
+    if !ready { return }
+    let trees: Vec<ToMeasure> = []
+    for w in s.map.worktrees {
+        if w.missing { continue }
+        trees.push(ToMeasure { path: w.path.clone(), skip: [o.path.clone() for o in s.map.worktrees if o.path != w.path && is_within(o.path, w.path)] })
+    }
+    s.measuring = Progress { state: .Running, total: trees.len() }
+    s.wanted.push(Job.Sizes { trees })
+}
+
+/// Ticks or unticks a row, or says why it cannot be ticked.
+priv fn Screen.toggle(mut s: Screen, row: u64) {
+    let key = ""
+    let why = ""
+    if s.lines.get_view(row) is .Some(l) {
+        key = l.key.clone()
+        if l.plan is .Blocked { why: w } { why = w.clone() }
+    }
+    if key == "" { return }
+    if why != "" { s.hint = "Can't clean this up: $why"; return }
+    s.hint = ""
+    let _ = if s.ticked.contains(key) { s.ticked.remove(key) } else { s.ticked.insert(key) }
+}
+
+/// Ticks every safe item in view, or clears the ticks when they are all ticked already.
+priv fn Screen.mark_safe(mut s: Screen) {
+    let keys = [l.key.clone() for l in s.lines if l.verdict == .Some(.Safe) && l.plan is .Ready { .. }]
+    let fresh: u64 = 0
+    for k in keys { if s.ticked.insert(k.clone()) { fresh += 1 } }
+    if keys.len() == 0 { s.hint = "Nothing here is marked safe" }
+    else if fresh == 0 { s.ticked = Set.new(); s.hint = "Cleared" }
+    else { s.hint = "Ticked ${keys.len()} safe items" }
+}
+
+priv fn Screen.review(mut s: Screen) {
+    let i = page_index(s.page)
+    if s.progress[i].state is .Running || s.measuring.state is .Running { s.hint = "Wait for this page to finish first"; return }
+    s.chores = []
+    for l in all_lines(s) {
+        if !s.ticked.contains(l.key) { continue }
+        if l.plan is .Ready { target } { s.chores.push(Chore { key: l.key.clone(), name: l.name.clone(), bytes: l.bytes, target: target.clone() }) }
+    }
+    if s.chores.len() == 0 { s.hint = "Tick something first with Space"; return }
+    s.chores_from = 0
+    s.cleanup = .Reviewing
+}
+
+/// Copies a brief for the ticked items, or for everything that needs a look when none are ticked.
+priv fn Screen.write_brief(mut s: Screen) {
+    let all = to_check(s.map)
+    let b = Batch { known: all.known }
+    if s.ticked.len() > 0 {
+        match s.page {
+            .Worktrees => b.trees = [w.clone() for w in s.map.worktrees if s.ticked.contains(w.path)],
+            .Branches => b.branches = [x.clone() for x in s.map.branches if s.ticked.contains("${x.repo}\n${x.name}")],
+            .Folders => if s.scan is .Some(x) { b.folders = [(it.clone(), plan_item(it, x, s.home)) for it in x.items if s.ticked.contains(it.path)] },
+            .Containers => b.boxes = [c.clone() for c in s.map.containers if s.ticked.contains("${c.context}\n${c.name}")],
+            _ => {},
+        }
+    } else {
+        match s.page {
+            .Worktrees => b.trees = all.trees.clone(),
+            .Branches => b.branches = all.branches.clone(),
+            .Containers => b.boxes = all.boxes.clone(),
+            // The folders in view, because a scan holds thousands.
+            .Folders => if s.scan is .Some(x) {
+                let shown = Set.new<str>()
+                for i in 0..std.num.min(s.lines.len(), 25) { let _ = shown.insert(s.lines[i].key.clone()) }
+                b.folders = [(it.clone(), plan_item(it, x, s.home)) for it in x.items if shown.contains(it.path)]
+            },
+            .Home => b = all.clone(),
+            _ => {},
+        }
+    }
+    if b.len() == 0 { s.hint = if s.page is .Folders { "Scan somewhere first" } else if s.page is .Home { "Open Worktrees, Branches or Containers first" } else { "Nothing here needs a look" }; return }
+    s.hint = "Copying..."
+    s.wanted.push(Job.Copy { text: brief(b), count: b.len() })
+}
+
+/// Back to the list. The disk page measures again, because a cleared cache has a new size.
+priv fn Screen.leave_cleanup(mut s: Screen) {
+    let ran = s.cleanup is .Over
+    s.cleanup = .Off
+    s.chores = []
+    if ran && s.page is .Space { s.start(.Space) }
+}
+
+/// Starts the next item. One at a time, so stopping takes effect after the current one.
+priv fn Screen.next_chore(mut s: Screen) {
+    if s.cleanup is .Working {
+        for c in mut s.chores {
+            if !(c.state is .Idle) { continue }
+            c.state = .Running
+            s.wanted.push(Job.Clean { key: c.key.clone(), target: c.target.clone(), bytes: c.bytes })
+            return
+        }
+    }
+    s.cleanup = .Over
+    s.wanted.push(Job.Figures)
+}
+
+priv fn Screen.cleaned(mut s: Screen, key: str, failed: str) {
+    let at: u64 = 0
+    for c in mut s.chores {
+        if c.key != key { at += 1; continue }
+        c.state = .Done
+        c.failed = failed.clone()
+        break
+    }
+    // Keep the current item in view.
+    if at + 1 > s.rows { s.chores_from = at + 1 - s.rows }
+    if failed == "" {
+        s.ticked.remove(key)
+        match s.page {
+            .Worktrees => {
+                s.map.worktrees = [w.clone() for w in s.map.worktrees if w.path != key]
+                // The branches they held are free now, so that page has to look again.
+                s.progress[page_index(.Branches)] = Progress {}
+            },
+            .Branches => s.map.branches = [b.clone() for b in s.map.branches if "${b.repo}\n${b.name}" != key],
+            .Folders => s.drop_item(key),
+            .Containers => {
+                s.map.containers = [c.clone() for c in s.map.containers if "${c.context}\n${c.name}" != key]
+                s.progress[page_index(.Worktrees)] = Progress {}
+            },
+            _ => {},
+        }
+    }
+    s.next_chore()
+}
+
+pub fn Screen.update(mut s: Screen, move msg: Msg) -> tui.Action {
+    s.stale = true
+    match move msg {
+        .Go { page } => s.go(page),
+        .Refresh => {
+            let p = s.page
+            if p is .Home { s.wanted.push(Job.Figures) }
+            else if p is .Folders { if s.scan.clone() is .Some(x) { s.scan_at(x.root) } }
+            else { s.start(p) }
+        },
+        .Measure => s.measure(),
+        .Show { only } => { s.only = only; s.table = tui.kit.TableState {} },
+        .Survey => s.survey_all(),
+        .Scan { root } => s.scan_at(root),
+        .StopScan => if s.progress[page_index(.Folders)].state is .Running { s.hint = "Stopping..."; s.wanted.push(Job.StopScan) },
+        .AskPath => s.typing = true,
+        .PickFolder => s.wanted.push(Job.PickFolder),
+        .Picked { path } => if path != "" { s.scan_at(path) },
+        .Elsewhere => if s.progress[page_index(.Folders)].state is .Running { s.hint = "Stop the scan first" } else { s.scan = .None; s.here = ""; s.lens = .Inside; s.fresh_list() },
+        .Open { row } => s.open_row(row),
+        .Up => s.go_up(),
+        .Look { lens } => { s.lens = lens; s.fresh_list() },
+        .Figures { mac } => s.mac = mac,
+        .Walked { sum, total } => {
+            let p = s.progress[page_index(.Folders)]
+            s.progress[page_index(.Folders)] = Progress { state: .Running, seen: if p.total == 0 { 0 } else { p.seen + 1 }, total }
+            s.walked.add(sum)
+        },
+        .Scanned { scan } => {
+            s.here = scan.root.clone()
+            if scan.items.len() == 0 { s.hint = "macOS did not allow that folder to be opened, or it does not exist" } else { s.scan = .Some(scan) }
+            s.fresh_list()
+        },
+        .Judged { looks } => { let had = s.scan.clone(); if move had is .Some(x) { attach(mut x, looks, s.home); s.scan = .Some(x) } },
+        .ScanDone => { s.progress[page_index(.Folders)].state = .Done; s.wanted.push(Job.Figures) },
+        .StopSent => return .None,
+        .Pick { row } => {
+            s.stale = false
+            s.hint = ""
+            s.table.select(row, s.lines.len(), s.rows)
+            let key = if s.lines.get_view(row) is .Some(l) { l.key.clone() } else { "" }
+            // A second click on a folder opens it. A place to scan needs only one.
+            if s.page is .Folders && (s.scan is .None || key == s.clicked) { s.open_row(row) } else { s.clicked = key }
+        },
+        .Toggle { row } => { s.stale = false; s.table.select(row, s.lines.len(), s.rows); s.toggle(row) },
+        .MarkSafe => { s.stale = false; s.mark_safe() },
+        .Review => { s.stale = false; s.review() },
+        .Confirm => if s.cleanup is .Reviewing { s.cleanup = .Working; s.next_chore() },
+        .Cancel => match s.cleanup {
+            .Working => s.cleanup = .Stopping,
+            .Stopping => {},
+            _ => s.leave_cleanup(),
+        },
+        .Cleaned { key, failed } => s.cleaned(key, failed),
+        .Tick | .Typed { .. } | .Submit | .Step { .. } | .Wheel { .. } | .Leave => return .None,
+        .Brief => { s.stale = false; s.write_brief() },
+        .Copied { count, failed } => {
+            s.stale = false
+            s.hint = if failed != "" { failed } else { "Copied a brief for $count item${if count == 1 { "" } else { "s" }}. Paste it into Claude Code, Codex or another agent." }
+        },
+        .Live { processes, containers, known, problems } => {
+            s.map.processes = processes
+            s.map.containers = containers
+            s.map.processes_known = known
+            s.map.problems.append_move(move problems)
+        },
+        .Total { page, count } => s.progress[page_index(page)].total = count,
+        .Tree { tree } => { s.map.worktrees.push(tree); s.progress[page_index(.Worktrees)].seen += 1 },
+        .Twig { branch } => { s.map.branches.push(branch); s.progress[page_index(.Branches)].seen += 1 },
+        .Problem { text } => s.map.problems.push(text),
+        .Size { path, usage } => {
+            s.measuring.seen += 1
+            for w in mut s.map.worktrees { if w.path == path { w.usage = usage } }
+        },
+        .Spot { place } => {
+            s.progress[page_index(.Space)].seen += 1
+            if move place is .Some(p) { s.map.places.push(p) }
+        },
+        // An older search that finishes late must not replace a newer one.
+        .Hits { serial, found } => if serial == s.serial { s.found = .Some(found); s.progress[page_index(.Search)].state = .Done },
+        .Finished { page } => {
+            s.progress[page_index(page)].state = .Done
+            if page is .Worktrees && s.surveying { s.surveying = false; s.measure() }
+        },
+        .SizesDone => s.measuring.state = .Done,
+    }
+    .Redraw
+}
+
+priv fn pressed(ev: terminal.Event, code: u32) -> bool { tui.matches_chord(tui.chord(code, 0), ev) }
+
+pub fn Screen.submit(mut s: Screen) {
+    if words_of(s.query.text()).len() == 0 { return }
+    s.serial += 1
+    s.asked = s.query.text().clone()
+    s.found = .None
+    s.stale = true
+    s.progress[page_index(.Search)] = Progress { state: .Running }
+    s.wanted.push(Job.Search { serial: s.serial, query: s.asked.clone() })
+}
+
+pub fn Screen.fresh_list(mut s: Screen) {
+    s.table = tui.kit.TableState {}
+    s.ticked = Set.new()
+    s.clicked = ""
+    s.stale = true
+}
+
+/// Asks for the dashboard's disk and memory figures. Quick, so it runs when the screen opens.
+pub fn Screen.refresh_figures(mut s: Screen) { s.wanted.push(Job.Figures) }
+
+/// Looks in the usual places for space that can be freed.
+priv fn Screen.survey_all(mut s: Screen) {
+    s.surveying = true
+    s.start(.Worktrees)
+    s.start(.Space)
+    s.wanted.push(Job.Figures)
+}
+
+pub fn Screen.scan_at(mut s: Screen, typed: str) {
+    let i = page_index(.Folders)
+    if s.progress[i].state is .Running { s.hint = "A scan is already running"; return }
+    let root = clean_path(typed, s.home)
+    if root == "" { s.hint = "Type a full path, such as /Applications or ~/Movies"; return }
+    s.typing = false
+    s.hint = ""
+    s.scan = .None
+    s.walked = Sum {}
+    s.lens = .Inside
+    s.progress[i] = Progress { state: .Running }
+    s.fresh_list()
+    s.wanted.push(Job.Scan { root })
+}
+
+/// Opens a folder in the scan, or starts scanning when choosing where to look.
+priv fn Screen.open_row(mut s: Screen, row: u64) {
+    if !(s.page is .Folders) || row >= s.lines.len() { return }
+    let key = s.lines[row].key.clone()
+    if s.scan is .None { s.scan_at(key); return }
+    let has = if s.scan is .Some(x) { inside(x, key).len() > 0 } else { false }
+    if !has { s.hint = "Nothing over ${human(KEEP_BYTES)} inside"; return }
+    s.here = key
+    s.lens = .Inside
+    s.hint = ""
+    s.fresh_list()
+}
+
+priv fn Screen.go_up(mut s: Screen) {
+    let top = if s.scan is .Some(x) { s.here == x.root } else { true }
+    if top { return }
+    let from = s.here.clone()
+    s.here = parent_of(s.here)
+    s.fresh_list()
+    s.rebuild()
+    for i in 0..s.lines.len() { if s.lines[i].key == from { s.table.select(i, s.lines.len(), s.rows); break } }
+}
+
+/// Takes a removed item out of the scan, and its size out of the folders above it.
+pub fn Screen.drop_item(mut s: Screen, key: str) {
+    let .Some(x) = s.scan.clone() else { return }
+    let gone: u64 = 0
+    let files: u64 = 0
+    for it in x.items { if it.path == key { gone = it.bytes; files = it.files } }
+    x.items = [it.clone() for it in x.items if !is_within(it.path, key)]
+    for it in mut x.items { if is_within(key, it.path) {
+        it.bytes = if it.bytes > gone { it.bytes - gone } else { 0 }
+        it.files = if it.files > files { it.files - files } else { 0 }
+    } }
+    s.scan = .Some(x)
+}
+
+/// Moves to the page `by` places along, wrapping round. Home is one of the places.
+priv fn Screen.step_page(mut s: Screen, forward: bool) {
+    let n = PAGES.len() + 1
+    let at = page_index(s.page)
+    let to = if forward { (at + 1) % n } else { (at + n - 1) % n }
+    s.go(if to == 0 { Page.Home } else { PAGES[to - 1] })
+}
+
+pub const VIEWS: [Option<Verdict>; 4] = [Option<Verdict>.None, .Some(.Safe), .Some(.Check), .Some(.Keep)]
+
+priv fn Screen.step_view(mut s: Screen, forward: bool) {
+    let at: u64 = 0
+    for i in 0..4 { if VIEWS[i] == s.only { at = i } }
+    s.only = VIEWS[if forward { (at + 1) % 4 } else { (at + 3) % 4 }]
+    s.table = tui.kit.TableState {}
+    s.stale = true
+}
+
+priv fn Screen.step_lens(mut s: Screen, forward: bool) {
+    let n = LENSES.len()
+    let at: u64 = 0
+    for i in 0..n { if LENSES[i] == s.lens { at = i } }
+    s.lens = LENSES[if forward { (at + 1) % n } else { (at + n - 1) % n }]
+    s.fresh_list()
+}
+
+/// Keys while a cleanup is on screen. Only `y` starts it, so a stray Enter does nothing.
+priv fn Screen.cleanup_key(mut s: Screen, ev: terminal.Event) -> tui.Action {
+    let n = s.chores.len()
+    if pressed(ev, terminal.KEY_DOWN) { if s.chores_from + s.rows < n { s.chores_from += 1 }; return .Redraw }
+    if pressed(ev, terminal.KEY_UP) { if s.chores_from > 0 { s.chores_from -= 1 }; return .Redraw }
+    if s.cleanup is .Reviewing && pressed(ev, 'y') { return s.update(Msg.Confirm) }
+    if pressed(ev, terminal.KEY_ESCAPE) || (s.cleanup is .Reviewing && pressed(ev, 'n')) { return s.update(Msg.Cancel) }
+    if s.cleanup is .Over && pressed(ev, terminal.KEY_ENTER) { return s.update(Msg.Cancel) }
+    // Returning `None` for Ctrl-C would quit in the middle of an item.
+    .Redraw
+}
+
+pub fn Screen.key(mut s: Screen, ev: terminal.Event, raw: [u8]) -> tui.Action {
+    if !(s.cleanup is .Off) { return s.cleanup_key(ev) }
+    if pressed(ev, terminal.KEY_TAB) { s.step_page(true); return .Redraw }
+    if tui.matches_chord(tui.chord(terminal.KEY_TAB, terminal.MOD_SHIFT), ev) { s.step_page(false); return .Redraw }
+    if s.page is .Folders && s.typing {
+        if pressed(ev, terminal.KEY_ESCAPE) { s.typing = false; return .Redraw }
+        if ev is .Paste { span } {
+            let from = span.off.to_u64()
+            let _ = s.place.paste(std.text.from_utf8_lossy(raw[from..from + span.len.to_u64()]))
+            return .Redraw
+        }
+        if ev is .Key { code, mods, kind, .. } {
+            if code == 'c' && (mods & terminal.MOD_CTRL) != 0 { return .None }
+            if s.place.handle_key(tui.KeyEvent { code, mods, kind }) is .Submit { let typed = s.place.text().clone(); s.scan_at(typed); s.stale = true }
+        }
+        return .Redraw
+    }
+    if s.page is .Folders && pressed(ev, terminal.KEY_BACKSPACE) { return s.update(Msg.Up) }
+    if pressed(ev, terminal.KEY_ESCAPE) {
+        if s.page is .Home { return .Quit }
+        s.go(.Home)
+        return .Redraw
+    }
+    if ev is .Mouse { kind, .. } {
+        let step: i64 = if kind == terminal.MOUSE_SCROLL_DOWN { 3 } else if kind == terminal.MOUSE_SCROLL_UP { -3 } else { 0 }
+        return if step != 0 && s.table.move_by(step, s.lines.len(), s.rows) { .Redraw } else { .None }
+    }
+    if s.page is .Search {
+        if ev is .Paste { span } {
+            let from = span.off.to_u64()
+            let _ = s.query.paste(std.text.from_utf8_lossy(raw[from..from + span.len.to_u64()]))
+            return .Redraw
+        }
+        let arrows = pressed(ev, terminal.KEY_UP) || pressed(ev, terminal.KEY_DOWN) || pressed(ev, terminal.KEY_PAGE_UP) || pressed(ev, terminal.KEY_PAGE_DOWN)
+        if !arrows {
+            if ev is .Key { code, mods, kind, .. } {
+                // Ctrl-C still quits.
+                if code == 'c' && (mods & terminal.MOD_CTRL) != 0 { return .None }
+                if s.query.handle_key(tui.KeyEvent { code, mods, kind }) is .Submit { s.submit() }
+                return .Redraw
+            }
+            return .None
+        }
+    }
+    if pressed(ev, 'q') { return .Quit }
+    if s.page is .Home {
+        let last = PAGES.len() - 1
+        if pressed(ev, terminal.KEY_DOWN) { s.menu = if s.menu == last { 0 } else { s.menu + 1 }; return .Redraw }
+        if pressed(ev, terminal.KEY_UP) { s.menu = if s.menu == 0 { last } else { s.menu - 1 }; return .Redraw }
+        if pressed(ev, terminal.KEY_ENTER) { s.go(PAGES[s.menu]); return .Redraw }
+    }
+    for i in 0..PAGES.len() { if pressed(ev, '1' + i.to_u32()) { s.go(PAGES[i]); return .Redraw } }
+    if s.table.handle_key(ev, s.lines.len(), s.rows) { return .Redraw }
+    let right = pressed(ev, terminal.KEY_RIGHT)
+    if right || pressed(ev, terminal.KEY_LEFT) {
+        // The nearest row of tabs: the views when a page has them, otherwise the pages.
+        if s.page is .Folders { s.step_lens(right) } else if has_verdicts(s.page) { s.step_view(right) } else { s.step_page(right) }
+        return .Redraw
+    }
+    if pressed(ev, '0') { s.go(.Home); return .Redraw }
+    if pressed(ev, ' ') {
+        s.toggle(s.table.selected)
+        if s.hint == "" { let _ = s.table.move_by(1, s.lines.len(), s.rows) }
+        return .Redraw
+    }
+    if s.page is .Folders {
+        if pressed(ev, terminal.KEY_ENTER) { return s.update(Msg.Open { row: s.table.selected }) }
+        if pressed(ev, 'g') { s.typing = true; return .Redraw }
+        if pressed(ev, 'x') { return s.update(Msg.StopScan) }
+        if pressed(ev, 'n') { return s.update(Msg.Elsewhere) }
+    }
+    if s.page is .Home && pressed(ev, 'f') { return s.update(Msg.Survey) }
+    if pressed(ev, 'r') { return s.update(Msg.Refresh) }
+    if pressed(ev, 'c') { return s.update(Msg.Review) }
+    if pressed(ev, 'b') { return s.update(Msg.Brief) }
+    if pressed(ev, 'm') { return s.update(Msg.Measure) }
+    if (has_verdicts(s.page) || s.page is .Folders) && pressed(ev, 's') { return s.update(Msg.MarkSafe) }
+    .None
+}
+
+pub fn has_verdicts(p: Page) -> bool { match p { .Worktrees | .Branches | .Containers => true, _ => false } }
+
+pub fn count_of(s: Screen, page: Page, v: Option<Verdict>) -> u64 {
+    let n: u64 = 0
+    match page {
+        .Worktrees => for w in s.map.worktrees { if v is .None || v == .Some(w.call.verdict) { n += 1 } },
+        .Branches => for b in s.map.branches { if v is .None || v == .Some(b.call.verdict) { n += 1 } },
+        .Containers => for c in s.map.containers { if v is .None || v == .Some(c.call.verdict) { n += 1 } },
+        _ => {},
+    }
+    n
+}
+
+/// One line on how a page's work is going, or what it found. `now` of 0 leaves the spinner out.
+pub fn status(s: Screen, page: Page, now: u64) -> str {
+    let p = s.progress[page_index(page)]
+    let turning = if now == 0 { "" } else { "${tui.kit.spinner_glyph(now / 250_000_000)} " }
+    match p.state {
+        .Idle => "",
+        .Running => if p.total > 0 { "${turning}${p.seen} of ${p.total}" } else { "${turning}working" },
+        .Done => match page {
+            .Worktrees | .Branches => "${count_of(s, page, .Some(.Safe))} safe, ${count_of(s, page, .Some(.Check))} to check",
+            .Containers => "${count_of(s, page, .Some(.Check))} to check",
+            .Search => if s.found is .Some(f) { "${f.hits.len()} found in ${f.searched} notes" } else { "" },
+            .Folders => if s.scan is .Some(x) { "${human(x.items.fold(0u64) { n, it => if it.path == x.root { it.bytes } else { n } })} scanned" } else { "" },
+            _ => "ready",
+        },
+    }
+}
+
+/// A clickable label. It does not take keyboard focus, so typing always reaches the search box.
+priv fn chip(mut v: tui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let th_on = v.theme().selected
+    let th_hover = v.theme().raised
+    v.row_keyed(key, tui.Box { padding: tui.Insets { left: 1, right: 1 }, background: if on { th_on } else { tui.Color {} }, hover_background: th_hover }) { mut v =>
+        v.text(label, .{ bold: on })
+        v.on_click(move msg)
+    }
+}
+
+/// A bar `width` cells wide. The number is always beside it, so it never carries the meaning alone.
+pub fn bar(full: f32, width: u64) -> str {
+    let on = (full * width.to_f32() + 0.5).to_u64()
+    let out = ""
+    for i in 0..width { out.push(if i < on { "█" } else { "░" }) }
+    out
+}
+
+priv fn draw_tiles(s: Screen, mut v: tui.View<Msg>) {
+    for t in tiles(s) {
+        v.row(tui.Box { width: .Fill }) { mut v =>
+            v.text(cell(t.name, 17), .{ dim: true })
+            v.text(cell(t.value, 18), .{ bold: true })
+            if t.full is .Some(f) { v.text("${bar(f, 20)} ") }
+            v.text(t.note, .{ dim: true, width: .Fill })
+        }
+    }
+    let apps = top_apps(s.mac)
+    if apps != "" { v.text_untrusted(apps, .{ dim: true, width: .Fill }) }
+    v.row(tui.Box { width: .Fill, gap: 1 }) { mut v => chip(mut v, "survey", "[f Find space to free]", false, Msg.Survey) }
+    v.text("")
+}
+
+priv fn draw_home(s: Screen, mut v: tui.View<Msg>) {
+    let now = v.now()
+    draw_tiles(s, mut v)
+    v.text("What would you like to look at?", .{ bold: true })
+    v.text("Click one, or use the arrow keys and Enter. Scans start only when you ask.", .{ dim: true })
+    if v.height() > 34 { v.text("") }
+    let selected = v.theme().selected
+    let raised = v.theme().raised
+    for i in 0..PAGES.len() {
+        let page = PAGES[i]
+        let on = i == s.menu
+        v.row_keyed("menu$i", tui.Box { width: .Fill, background: if on { selected } else { tui.Color {} }, hover_background: raised }) { mut v =>
+            v.text(cell(" ${i + 1}  ${page_name(page)}", 20), .{ bold: true })
+            v.text(cell(page_hint(page), 66), .{ dim: !on })
+            v.text(status(s, page, now), .{ width: .Fill })
+            v.on_click(Msg.Go { page })
+        }
+        if v.height() > 34 { v.text("") }
+    }
+}
+
+pub fn can_clean(p: Page) -> bool { has_verdicts(p) || p is .Space || p is .Folders }
+
+priv fn tick_of(s: Screen, l: Line) -> str {
+    if !can_clean(s.page) { return "" }
+    if l.plan is .Blocked { .. } { return "    " }
+    if s.ticked.contains(l.key) { "[x] " } else { "[ ] " }
+}
+
+priv fn draw_line(l: Line, row: u64, selected: bool, tick: str, width: u64, mut v: tui.View<Msg>) {
+    let name = if width > 90 { width / 2 - 10 } else { 34 }
+    let color = match l.verdict {
+        .Some(.Safe) => v.theme().ok.foreground,
+        .Some(.Check) => v.theme().warn.foreground,
+        _ => v.theme().quiet.foreground,
+    }
+    let back = if selected { v.theme().selected } else { tui.Color {} }
+    let hover = v.theme().raised
+    v.row_keyed("row$row", tui.Box { width: .Fill, selected, background: back, hover_background: hover }) { mut v =>
+        if tick != "" { v.row_keyed("tick$row", tui.Box {}) { mut v => v.text(tick); v.on_click(Msg.Toggle { row }) } }
+        if l.verdict is .Some(x) { v.text(cell(verdict_name(x), 8), .{ foreground: color, bold: true }) }
+        // Names come from disk and Docker, so they are never trusted to be printable.
+        v.text_untrusted(cell(l.name, name))
+        v.text_untrusted(cell(l.size, 12))
+        v.text_untrusted(l.note, .{ dim: !selected, width: .Fill })
+        v.on_click(Msg.Pick { row })
+    }
+}
+
+priv fn draw_tools(s: Screen, mut v: tui.View<Msg>) {
+    let now = v.now()
+    v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
+        if has_verdicts(s.page) {
+            for i in 0..4 {
+                let name = match VIEWS[i] { .None => "All", .Some(.Safe) => "Safe", .Some(.Check) => "Check", .Some(.Keep) => "In use" }
+                chip(mut v, "view$i", "$name ${count_of(s, s.page, VIEWS[i])}", s.only == VIEWS[i], Msg.Show { only: VIEWS[i] })
+            }
+        }
+        if s.progress[page_index(s.page)].state is .Running || s.page is .Search { v.text(status(s, s.page, now), .{ dim: true }) }
+    }
+    if s.page is .Folders {
+        v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
+            if s.scan is .Some(_) { for i in 0..LENSES.len() { chip(mut v, "lens$i", lens_name(LENSES[i]), s.lens == LENSES[i], Msg.Look { lens: LENSES[i] }) } }
+        }
+        v.text_untrusted(scan_words(s), .{ dim: true, width: .Fill })
+        v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
+            if s.ticked.len() > 0 { chip(mut v, "clean", "[c Clean up ${s.ticked.len()}]", true, Msg.Review) }
+            if s.scan is .Some(_) { chip(mut v, "up", "[Backspace Up]", false, Msg.Up); chip(mut v, "refresh", "[r Scan again]", false, Msg.Refresh); chip(mut v, "else", "[n Scan elsewhere]", false, Msg.Elsewhere); chip(mut v, "brief", "[b Copy brief for agents]", false, Msg.Brief) }
+            if s.progress[page_index(.Folders)].state is .Running { chip(mut v, "stop", "[x Stop]", false, Msg.StopScan) }
+            else { chip(mut v, "ask", "[g Type a path]", s.typing, Msg.AskPath) }
+        }
+        return
+    }
+    // Actions get their own row, so they still fit in an 80-column window.
+    if s.page is .Search { return }
+    v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
+        if has_verdicts(s.page) { chip(mut v, "marksafe", "[s Tick all safe]", false, Msg.MarkSafe) }
+        if can_clean(s.page) && s.ticked.len() > 0 { chip(mut v, "clean", "[c Clean up ${s.ticked.len()}]", true, Msg.Review) }
+        if has_verdicts(s.page) { chip(mut v, "brief", "[b Copy brief for agents]", false, Msg.Brief) }
+        if s.page is .Worktrees && s.progress[page_index(.Worktrees)].state is .Done {
+            let label = if s.measuring.state is .Running { "${tui.kit.spinner_glyph(now / 250_000_000)} Measuring ${s.measuring.seen} of ${s.measuring.total}" } else { "[m Measure sizes]" }
+            chip(mut v, "measure", label, false, Msg.Measure)
+        }
+        chip(mut v, "refresh", "[r Refresh]", false, Msg.Refresh)
+    }
+}
+
+priv fn draw_page(mut s: Screen, width: u64, mut v: tui.View<Msg>) {
+    if s.page is .Search {
+        tui.text_input_themed(mut v, "query", mut s.query, "Type words and press Enter", .{ border: .Rounded })
+    }
+    if s.page is .Folders && s.typing { tui.text_input_themed(mut v, "place", mut s.place, "A folder, such as ~/Movies, then Enter", .{ border: .Rounded }) }
+    draw_tools(s, mut v)
+    v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
+        if s.lines.len() == 0 {
+            let running = s.progress[page_index(s.page)].state is .Running
+            let hint = if running { "Looking..." } else if s.page is .Search && s.found is .None { "Every word must appear in the note." } else { "Nothing here." }
+            v.text(hint, .{ dim: true })
+        }
+        let (first, end) = s.table.visible_bounds(s.lines.len(), s.rows)
+        for i in first..end { draw_line(s.lines[i], i, i == s.table.selected, tick_of(s, s.lines[i]), width, mut v) }
+    }
+    v.divider()
+    v.col(tui.Box { width: .Fill, height: .Fixed(5), clip: true }) { mut v =>
+        if s.lines.get_view(s.table.selected) is .Some(l) {
+            v.text_untrusted("${l.name}: ${l.note}", .{ bold: true, width: .Fill, wrap: true })
+            let next = match l.plan {
+                .Ready { target } => "Clean up: ${std.text.join([spelled(c) for c in commands(target)], " && ")}  (${consequence(target)})",
+                .Blocked { why } => if can_clean(s.page) && why != "" && why != l.note { "Can't be cleaned up: $why" } else { "" },
+            }
+            if next != "" { v.text_untrusted(next, .{ width: .Fill, wrap: true }) }
+            for d in l.detail { v.text_untrusted(d, .{ width: .Fill, wrap: true }) }
+        }
+        for p in s.map.problems { v.text_untrusted("Could not read: $p", .{ width: .Fill }) }
+    }
+}
+
+/// The heading and note for the cleanup page. `turning` goes before text that is still changing.
+pub fn cleanup_words(s: Screen, turning: str) -> (str, str) {
+    let bytes: u64 = 0
+    let done: u64 = 0
+    let left: u64 = 0
+    for c in s.chores {
+        if s.cleanup is .Reviewing || (c.state is .Done && c.failed == "") { bytes += c.bytes }
+        if c.state is .Done { if c.failed == "" { done += 1 } else { left += 1 } }
+    }
+    let n = s.chores.len()
+    let size = if bytes > 0 { ", up to ${human(bytes)}" } else { "" }
+    let title = match s.cleanup {
+        .Off => "",
+        .Reviewing => "Clean up $n item${if n == 1 { "" } else { "s" }}$size?",
+        .Working => "${turning}Cleaning up: ${done + left} of $n",
+        .Stopping => "Stopping after this one...",
+        .Over => "Finished: $done cleaned up$size, $left left alone, ${n - done - left} not started",
+    }
+    let note = if s.cleanup is .Reviewing { "These commands will run. Each item is checked again first, and left alone if anything changed." }
+        else { "A record with undo steps is kept in ~/Library/Logs/tidy-cleanup.log" }
+    (title, note)
+}
+
+priv fn draw_cleanup(s: Screen, mut v: tui.View<Msg>) {
+    let now = v.now()
+    let n = s.chores.len()
+    let (title, note) = cleanup_words(s, "${tui.kit.spinner_glyph(now / 250_000_000)} ")
+    v.text(title, .{ bold: true })
+    v.text(note, .{ dim: true })
+    v.text("")
+    let good = v.theme().ok.foreground
+    let bad = v.theme().danger.foreground
+    v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
+        for i in s.chores_from..std.num.min(n, s.chores_from + s.rows / 2 + 1) {
+            let c = s.chores[i]
+            let mark = match c.state { .Idle => "  ", .Running => "${tui.kit.spinner_glyph(now / 250_000_000)} ", .Done => if c.failed == "" { "ok " } else { "no " } }
+            let ink = if !(c.state is .Done) { tui.Color {} } else if c.failed == "" { good } else { bad }
+            v.text_untrusted("$mark${c.name}  ${if c.bytes > 0 { human(c.bytes) } else { "" }}  ${if c.failed != "" { c.failed.clone() } else { consequence(c.target) }}", .{ width: .Fill, foreground: ink })
+            v.text_untrusted("     ${std.text.join([spelled(k) for k in commands(c.target)], " && ")}", .{ width: .Fill, dim: true })
+        }
+    }
+    v.row(tui.Box { width: .Fill, gap: 2 }) { mut v =>
+        match s.cleanup {
+            .Reviewing => {
+                chip(mut v, "no", "[Esc Cancel]", true, Msg.Cancel)
+                chip(mut v, "yes", "[y Yes, clean up $n]", false, Msg.Confirm)
+            },
+            .Working => chip(mut v, "stop", "[Esc Stop after this one]", false, Msg.Cancel),
+            .Over => chip(mut v, "back", "[Enter Back to the list]", true, Msg.Cancel),
+            _ => {},
+        }
+    }
+}
+
+pub fn Screen.draw(mut s: Screen, mut v: tui.View<Msg>) {
+    s.drawn = true
+    let width = v.width().to_u64()
+    let height = v.height().to_u64()
+    let used: u64 = if s.page is .Search { 16 } else if s.page is .Folders { if s.typing { 19 } else { 16 } } else { 14 }
+    s.rows = if height > used + 2 { height - used } else { 3 }
+    if s.stale { s.rebuild() }
+    v.col(tui.Box { width: .Fill, height: .Fill, padding: tui.Insets { left: 1, right: 1 } }) { mut v =>
+        let narrow = width < 100
+        v.row(tui.Box { width: .Fill, gap: if narrow { 0 } else { 1 } }) { mut v =>
+            chip(mut v, "nav0", "0 Home", s.page is .Home, Msg.Go { page: .Home })
+            for i in 0..PAGES.len() { chip(mut v, "nav${i + 1}", "${i + 1} ${if narrow { short_name(PAGES[i]) } else { page_name(PAGES[i]) }}", s.page == PAGES[i], Msg.Go { page: PAGES[i] }) }
+        }
+        v.text("")
+        if !(s.cleanup is .Off) { draw_cleanup(s, mut v) } else if s.page is .Home {
+            draw_home(s, mut v)
+            v.spacer(.Fill, .Fill)
+        } else { draw_page(mut s, width, mut v) }
+        if s.hint != "" && s.cleanup is .Off { v.text_untrusted(s.hint, .{ bold: true, width: .Fill }) }
+        v.text(footer(s), .{ dim: true, width: .Fill, wrap: true })
+    }
+}
+
+/// The keys that work right now.
+priv fn footer(s: Screen) -> str {
+    if !(s.cleanup is .Off) { return "up/down scroll" }
+    match s.page {
+        .Home => "up/down choose   Enter open   f find space   b copy brief   1-7 or Tab go to a page   q quit",
+        .Folders => if s.typing { "Enter scan   Esc cancel" } else { "left/right change view   Enter open   Backspace up   Space tick   c clean up   g type a path   Esc home   q quit" },
+        .Search => "Enter search   up/down move   Tab next page   Esc home",
+        .Worktrees | .Branches | .Containers => "left/right change view   up/down move   Space tick   c clean up   b brief   Tab or 1-7 page   Esc home   q quit",
+        .Space => "left/right change page   up/down move   Space tick   c clean up   Esc home   q quit",
+        .Processes => "left/right change page   up/down move   r refresh   Esc home   q quit",
+    }
+}
