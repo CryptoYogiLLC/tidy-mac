@@ -27,6 +27,7 @@ You need a Mac with Apple Silicon, macOS 15 or later, the Xcode Command Line Too
 
 ```sh
 git clone https://github.com/CryptoYogiLLC/tidy-mac.git && cd tidy-mac
+blood pkg fetch   # downloads the libraries pinned in package.lock
 sh make-app.sh    # builds ./tidy and Tidy.app
 ./tidy            # terminal screen
 open Tidy.app     # window
